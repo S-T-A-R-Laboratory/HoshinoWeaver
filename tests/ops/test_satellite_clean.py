@@ -1,14 +1,18 @@
 """Tests for SatelliteCleanOp: sliding window alignment + median."""
-import numpy as np
-import pytest
 import asyncio
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from hoshicore.ops.satellite_clean_op import SatelliteCleanOp, _FrameSlot
+import cv2
+import numpy as np
+import pytest
+
 from hoshicore.component.norma.detection import DetectedStars
 from hoshicore.component.norma.geometry_view import GeometryView
 from hoshicore.component.norma.types import CameraModel, Intrinsics
+from hoshicore.ops import satellite_clean_op
+from hoshicore.ops.satellite_clean_op import SatelliteCleanOp, _FrameSlot
 
 
 def test_mask_resized_from_original_for_detection_and_fusion(monkeypatch):
@@ -155,7 +159,6 @@ class TestChainRotation:
 
     def _make_buffer(self, angles):
         """Create a buffer of FrameSlots with known adjacent rotations."""
-        from collections import deque
         buffer = deque()
         for i, angle in enumerate(angles):
             slot = _FrameSlot(
@@ -190,7 +193,6 @@ class TestChainRotation:
         np.testing.assert_allclose(product, np.eye(3), atol=1e-10)
 
     def test_none_rotation_returns_none(self):
-        from collections import deque
         buffer = deque()
         for _ in range(3):
             buffer.append(_FrameSlot(
@@ -231,11 +233,46 @@ class TestHomographyFromRotation:
 class TestProcessCenter:
     """Test _process_center with synthetic translated frames."""
 
+    @pytest.mark.parametrize('shape,dtype,broken_link', [
+        ((13, 19, 3), np.uint16, False),
+        ((13, 19), np.uint8, True),
+        ((13, 19, 4), np.float32, False),
+    ])
+    def test_masked_window_matches_two_medians_with_one_reduction(
+            self, monkeypatch: pytest.MonkeyPatch, shape: tuple[int, ...],
+            dtype: type[np.generic], broken_link: bool) -> None:
+        rng = np.random.default_rng(24)
+        frames = [rng.integers(0, 250, shape).astype(dtype) for _ in range(3)]
+        if dtype == np.float32:
+            frames[0][4, 6] = np.nan
+        originals = [frame.copy() for frame in frames]
+        H = np.array([[1., 0., 1.], [0., 1., 0.], [0., 0., 1.]])
+        buffer = deque(_FrameSlot(frame, None, np.eye(3)) for frame in frames)
+        if broken_link:
+            buffer[1].R_to_next = None
+        monkeypatch.setattr(SatelliteCleanOp, '_homography_from_rotation',
+                            staticmethod(lambda src, dst, rot: H if rot is not None else None))
+        neighbors = [frames[0]] if broken_link else [frames[0], frames[2]]
+        shifted = [cv2.warpPerspective(f, H, shape[:2][::-1], borderMode=cv2.BORDER_REPLICATE)
+                   for f in neighbors]
+        sky = np.median([frames[1], *shifted], axis=0).astype(dtype)
+        ground = np.median([frames[1], *neighbors], axis=0).astype(dtype)
+        mask = (np.indices(shape[:2]).sum(axis=0) % 2).astype(np.uint8)
+        expected = np.where(mask[..., None] if len(shape) == 3 else mask, sky, ground)
+
+        reduce = Mock(wraps=satellite_clean_op.median_reduce_chunk)
+        monkeypatch.setattr(satellite_clean_op, 'median_reduce_chunk', reduce)
+        actual = SatelliteCleanOp._process_center(buffer, 1, mask)
+        assert actual.dtype == dtype
+        np.testing.assert_array_equal(actual, expected)
+        reduce.assert_called_once()
+        for frame, original in zip(frames, originals):
+            np.testing.assert_array_equal(frame, original)
+
     def _make_shifted_buffer(self, n_frames=5, shape=(100, 150, 3),
                              shift_x=5, satellite_frame=None,
                              satellite_region=None):
         """Create buffer with pure-translation shifted frames."""
-        from collections import deque
         rng = np.random.default_rng(42)
         base = rng.normal(100, 10, shape).clip(0, 255).astype(np.uint8)
 
@@ -243,7 +280,6 @@ class TestProcessCenter:
         for i in range(n_frames):
             # Shift image by i*shift_x pixels horizontally
             M = np.float32([[1, 0, i * shift_x], [0, 1, 0]])
-            import cv2
             shifted = cv2.warpAffine(
                 base, M, (shape[1], shape[0]),
                 borderMode=cv2.BORDER_REPLICATE)
@@ -289,7 +325,6 @@ class TestProcessCenter:
 
     def test_single_frame_passthrough(self):
         """Single frame (no neighbors) should pass through unchanged."""
-        from collections import deque
         arr = np.random.default_rng(0).integers(
             0, 255, (50, 60, 3), dtype=np.uint8)
         buffer = deque([_FrameSlot(original=arr, geo=None)])

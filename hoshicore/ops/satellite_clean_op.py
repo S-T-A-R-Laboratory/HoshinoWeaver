@@ -278,8 +278,8 @@ class SatelliteCleanOp(BaseOp):
         center = buffer[center_pos]
         h, w = center.original.shape[:2]
 
-        aligned_all = [center.original]
-        original_all = [center.original]
+        samples = [center.original]
+        ground_mask = (mask == 0).astype(np.uint8) if mask is not None else None
         for pos in range(len(buffer)):
             if pos == center_pos:
                 continue
@@ -291,27 +291,15 @@ class SatelliteCleanOp(BaseOp):
             aligned = cv2.warpPerspective(
                 buffer[pos].original, H, (w, h),
                 borderMode=cv2.BORDER_REPLICATE)
-            aligned_all.append(aligned)
-            original_all.append(buffer[pos].original)
+            if ground_mask is not None:
+                # Every frame uses the same sky/ground choice at each output pixel.
+                cv2.copyTo(buffer[pos].original, ground_mask, aligned)
+            samples.append(aligned)
 
-        if len(aligned_all) == 1:
+        if len(samples) == 1:
             return center.original
 
-        if mask is None:
-            sky_stack = np.stack(aligned_all, axis=0)
-            return median_reduce_chunk(sky_stack)
-
-        sky_stack = np.stack(aligned_all, axis=0)
-        ground_stack = np.stack(original_all, axis=0)
-        sky_median = median_reduce_chunk(sky_stack)
-        ground_median = median_reduce_chunk(ground_stack)
-
-        if sky_median.ndim == 3:
-            mask_3d = mask[:, :, np.newaxis]
-        else:
-            mask_3d = mask
-        result = np.where(mask_3d, sky_median, ground_median)
-        return result
+        return median_reduce_chunk(np.stack(samples, axis=0))
 
     @staticmethod
     def _chain_rotation(
