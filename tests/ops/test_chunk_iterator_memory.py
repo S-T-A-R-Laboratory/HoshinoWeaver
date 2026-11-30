@@ -1,15 +1,20 @@
 """Chunk reducers must release completed workspaces while preserving outputs."""
 import asyncio
 import weakref
+from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import yaml
 
 from hoshicore._custom_op import _dispatch
 from hoshicore._custom_op.ops.median import median_reduce_chunk_numpy
 from hoshicore.component.data_container import FastGaussianParam
 from hoshicore.component.frame_buffer import MemoryFrameBuffer
+from hoshicore.engine.build import validate_and_build_order
+from hoshicore.engine.wiring import run_dag
+from hoshicore.ops import sigma_clip_ops
 from hoshicore.ops.sigma_clip_ops import (
     HuberMeanIteratorOp, MedianReduceOp, SigmaClipFusedChunkOp, SigmaClipIteratorOp,
 )
@@ -17,6 +22,57 @@ from hoshicore.ops.sigma_clip_ops import (
 
 REDUCERS = [SigmaClipIteratorOp, SigmaClipFusedChunkOp,
             HuberMeanIteratorOp, MedianReduceOp]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ports', [('result',), ('statistics',), ('result', 'statistics')])
+async def test_fused_chunks_materialize_only_subscribed_outputs(monkeypatch, ports):
+    path = Path(__file__).resolve().parents[2] / 'hoshicore/dag/base/sigma_clip_fused.yaml'
+    spec = yaml.safe_load(path.read_text(encoding='utf-8'))
+    spec['outputs'] = {port: spec['outputs'][port] for port in ports}
+    dag = validate_and_build_order(spec)
+    frame = np.tile(np.array([1, 2, 7], dtype=np.uint16), (5, 2, 1))
+    mask = np.ones(frame.shape[:2], bool)
+    mask[-1] = False
+    kernel = sigma_clip_ops.custom_sigma_clip_fused_chunk
+    previous_stats = []
+
+    def observe_kernel(*args, **kwargs):
+        if 'statistics' not in ports:
+            assert all(ref() is None for ref in previous_stats)
+        arrays = kernel(*args, **kwargs)
+        previous_stats[:] = [weakref.ref(array) for array in arrays]
+        return arrays
+
+    wrap = SigmaClipFusedChunkOp._wrap_output
+
+    def observe_wrap(op, result, configs):
+        assert (result is not None) == ('result' in ports)
+        if 'statistics' not in ports:
+            assert not op._chunk_states
+            assert all(ref() is None for ref in previous_stats)
+        payload = wrap(op, result, configs)
+        assert set(payload) == set(ports)
+        return payload
+
+    monkeypatch.setattr(sigma_clip_ops, 'custom_sigma_clip_fused_chunk', observe_kernel)
+    monkeypatch.setattr(SigmaClipFusedChunkOp, '_wrap_output', observe_wrap)
+    if 'result' not in ports:
+        unexpected_mean = Mock(side_effect=AssertionError("unsubscribed mean image"))
+        monkeypatch.setattr(FastGaussianParam, 'rounded_mean', unexpected_mean)
+    outputs = await asyncio.wait_for(run_dag(
+        dag, {'data': [frame, frame + 1]},
+        {'buffer_mode': 'memory', 'chunk_rows': 2, 'mask': mask}, progress=False), 10)
+    if 'result' in ports:
+        image = outputs['result']
+        assert image.dtype == np.uint16 and image.data.dtype == np.float64
+        np.testing.assert_array_equal(image.data, mask[..., None] * np.array([2, 2, 8]))
+    if 'statistics' in ports:
+        stats = outputs['statistics']
+        assert stats.source_dtype == np.uint16 and stats.ddof == 1
+        np.testing.assert_array_equal(stats.sum_mu, mask[..., None] * np.array([3, 5, 15]))
+        np.testing.assert_array_equal(stats.square_sum, mask[..., None] * np.array([5, 13, 113]))
+        np.testing.assert_array_equal(stats.n, np.broadcast_to(2 * mask[..., None], frame.shape))
 
 
 @pytest.mark.parametrize('backend', ['numpy', 'cpu'])
@@ -64,7 +120,9 @@ def test_completed_chunk_work_is_released(monkeypatch, backend, op_type, fail):
 
     def observe_finalize(state):
         result = finalize(state)
-        if state.get('accepted') is not None:
+        if isinstance(op, SigmaClipFusedChunkOp):
+            accepted_refs.extend(weakref.ref(array) for array in state['statistics'])
+        elif state.get('accepted') is not None:
             accepted_refs.append(weakref.ref(state['accepted']))
         return result
 
@@ -84,7 +142,7 @@ def test_completed_chunk_work_is_released(monkeypatch, backend, op_type, fail):
     else:
         asyncio.run(op._async_execute(configs))
         np.testing.assert_array_equal(outputs[0]['result'].data, 100)
-        if accepted_refs:
+        if 'statistics' in op.OUTPUTS:
             stats = outputs[0]['statistics']
             np.testing.assert_array_equal(stats.sum_mu, reference.sum_mu)
             np.testing.assert_array_equal(stats.square_sum, reference.square_sum)

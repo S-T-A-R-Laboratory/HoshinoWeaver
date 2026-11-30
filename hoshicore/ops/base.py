@@ -208,6 +208,11 @@ class BaseOp(object):
             converted_inputs[key] = queue.get()
         return converted_inputs
 
+    def _subscribed_outputs(self) -> frozenset[str]:
+        """Unwired, standalone calls retain the full output contract."""
+        return (frozenset(name for name, queues in self.outputs.items() if queues)
+                or frozenset(self.OUTPUTS))
+
     async def _send_sentinel(self) -> None:
         """发送正常结束信号"""
         for key, queue_list in self.outputs.items():
@@ -449,6 +454,7 @@ class ChunkIteratorBaseOp(BaseOp):
         try:
             first_frame, first_weight = frame_buffer[0]
             h, w = first_frame.shape[:2]
+            self._source_dtype = first_frame.dtype
             del first_frame  # release mmap immediately — prevents Windows file-lock on cleanup
             del first_weight
             n_chunks = (h + chunk_rows - 1) // chunk_rows
@@ -479,7 +485,8 @@ class ChunkIteratorBaseOp(BaseOp):
                     self._prepare_next_pass(state, pass_idx)
 
                 chunk_result = self._finalize_chunk(state)
-                result_chunks.append(chunk_result[out_start:out_end])
+                if chunk_result is not None:
+                    result_chunks.append(chunk_result[out_start:out_end])
                 output_state = self._chunk_output_state(state)
                 if output_state is not None:
                     self._chunk_states.append(output_state)
@@ -488,7 +495,9 @@ class ChunkIteratorBaseOp(BaseOp):
                 self.tracker.update(self.name)
                 chunk_idx += 1
 
-            result = np.concatenate(result_chunks, axis=0)
+            if chunk_idx == 0:
+                raise ValueError("cannot reduce frames without any chunks")
+            result = np.concatenate(result_chunks, axis=0) if result_chunks else None
             await self._broadcast_outputs(
                 self._wrap_output(result, configs))
         finally:
@@ -515,7 +524,7 @@ class ChunkIteratorBaseOp(BaseOp):
     def _prepare_next_pass(self, state: Any, pass_idx: int) -> None:
         pass
 
-    def _finalize_chunk(self, state: Any) -> np.ndarray:
+    def _finalize_chunk(self, state: Any) -> np.ndarray | None:
         raise NotImplementedError
 
     def _chunk_output_state(self, state: Any) -> Any:
@@ -527,7 +536,7 @@ class ChunkIteratorBaseOp(BaseOp):
         """
         return None
 
-    def _wrap_output(self, result: np.ndarray,
+    def _wrap_output(self, result: np.ndarray | None,
                      configs: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 

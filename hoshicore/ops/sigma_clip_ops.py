@@ -548,7 +548,6 @@ class SigmaClipFusedChunkOp(ChunkIteratorBaseOp):
             'row_end': row_end,
             'w': w,
             'static_mask': static_mask_chunk,
-            'accepted': None,
             '_done': False,
         }
 
@@ -589,16 +588,12 @@ class SigmaClipFusedChunkOp(ChunkIteratorBaseOp):
             skip_zero_rgb=is_rgb, channels=channels)
 
         chunk_shape = first_data.shape
-        source_dtype = first_data.dtype
-        accepted = FastGaussianParam(
-            sum_mu=acc_sum.reshape(chunk_shape),
-            square_sum=acc_sq.reshape(chunk_shape),
-            n=acc_n.reshape(chunk_shape),
-            ddof=1,
-            source_dtype=source_dtype,
-            inplace_calc=False,
-        )
-        state['accepted'] = accepted
+        subscribed = self._subscribed_outputs()
+        if 'result' in subscribed:
+            state['result'] = FastGaussianParam.rounded_mean(acc_sum, acc_n).reshape(chunk_shape)
+        if 'statistics' in subscribed:
+            state['statistics'] = (acc_sum.reshape(chunk_shape), acc_sq.reshape(chunk_shape),
+                                   acc_n.reshape(chunk_shape))
         state['_done'] = True
 
     def _merge_chunk(self, state, chunk_data, chunk_weight, frame_idx):
@@ -608,35 +603,27 @@ class SigmaClipFusedChunkOp(ChunkIteratorBaseOp):
         return state['_done']
 
     def _finalize_chunk(self, state):
-        return state['accepted'].mu
+        return state.get('result')
 
     def _chunk_output_state(self, state):
-        return {'accepted': state['accepted']}
+        return state.get('statistics')
 
     def _wrap_output(self, result, configs):
-        chunk_states = self._chunk_states
-        sum_mu = np.concatenate(
-            [s['accepted'].sum_mu for s in chunk_states], axis=0)
-        square_sum = np.concatenate(
-            [s['accepted'].square_sum for s in chunk_states], axis=0)
-        n = np.concatenate(
-            [s['accepted'].n for s in chunk_states], axis=0)
-
-        # Infer source_dtype from first chunk
-        source_dtype = chunk_states[0]['accepted'].source_dtype
-
-        accepted_full = FastGaussianParam(
-            sum_mu=sum_mu,
-            square_sum=square_sum,
-            n=n,
-            ddof=1,
-            source_dtype=source_dtype,
-            inplace_calc=False,
-        )
-
-        result_img = FloatImage(result, dtype=source_dtype)
+        outputs = {}
+        if result is not None:
+            outputs['result'] = FloatImage(result, dtype=self._source_dtype)
+        if self._chunk_states:
+            sums, squares, counts = zip(*self._chunk_states)
+            outputs['statistics'] = FastGaussianParam(
+                sum_mu=np.concatenate(sums, axis=0),
+                square_sum=np.concatenate(squares, axis=0),
+                n=np.concatenate(counts, axis=0),
+                ddof=1,
+                source_dtype=self._source_dtype,
+                inplace_calc=False,
+            )
         logger.info(f"{self.name} fused sigma clipping complete.")
-        return {"result": result_img, "statistics": accepted_full}
+        return outputs
 
 @register_op()
 class HuberMeanIteratorOp(ChunkIteratorBaseOp):

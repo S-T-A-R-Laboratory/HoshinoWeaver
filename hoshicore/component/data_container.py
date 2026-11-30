@@ -220,8 +220,11 @@ class FastGaussianParam:
 
     @property
     def mu(self) -> np.ndarray:
-        safe_n = np.where(self.n > 0, self.n, 1)
-        return np.round(self.sum_mu / safe_n)
+        return self.rounded_mean(self.sum_mu, self.n)
+
+    @staticmethod
+    def rounded_mean(sum_mu: np.ndarray, n: np.ndarray) -> np.ndarray:
+        return np.round(sum_mu / np.where(n > 0, n, 1))
 
     @property
     def var(self) -> np.ndarray:
