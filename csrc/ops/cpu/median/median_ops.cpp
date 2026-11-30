@@ -32,6 +32,22 @@ void median_reduce_chunk_kernel(const py::buffer_info& stack_info, py::buffer_in
     auto* HNW_RESTRICT out_ptr = static_cast<T*>(out_info.ptr);
     const ssize_t n_frames = stack_info.shape[0];
     const ssize_t plane_size = out_info.size;
+
+    if constexpr (std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t>) {
+        if (n_frames == 3 && !skip_zero_rgb) {
+            HNW_PRAGMA_OMP_PARALLEL_FOR_SIMD(schedule(static))
+            for (ssize_t idx = 0; idx < plane_size; ++idx) {
+                const T a = stack_ptr[idx];
+                const T b = stack_ptr[plane_size + idx];
+                const T c = stack_ptr[2 * plane_size + idx];
+                const T lo = std::min(a, b);
+                const T hi = std::max(a, b);
+                out_ptr[idx] = std::max(lo, std::min(c, hi));
+            }
+            return;
+        }
+    }
+
     const ssize_t channels = stack_info.ndim == 4 ? stack_info.shape[3] : 1;
     skip_zero_rgb = skip_zero_rgb && channels >= 3;
 
@@ -170,5 +186,5 @@ py::array median_reduce_chunk_dispatch(const py::array& stack, bool skip_zero_rg
 void bind_median_ops(py::module_& m) {
     m.def("median_reduce_chunk", &median_reduce_chunk_dispatch, py::arg("stack"),
           py::arg("skip_zero_rgb") = false,
-          "Reduce a stack chunk along frame axis 0 using a CPU nth_element kernel.");
+          "Compute the per-sample median along frame axis 0 on the CPU.");
 }

@@ -1,4 +1,5 @@
 import asyncio
+from itertools import product
 from unittest import mock
 
 import cv2
@@ -52,6 +53,28 @@ def _naive_median_filter_2d(image: np.ndarray, ksize: int) -> np.ndarray:
 
 
 class TestFilterMedianCustomOps(CustomOpsTestCase):
+    def test_three_frame_integer_median_with_ties_extremes_and_tail(self) -> None:
+        module, reason = median_ops._load_compiled_module_result()
+        if module is None:
+            self.skipTest(reason or "compiled backend unavailable")
+        for dtype in (np.uint8, np.uint16):
+            values = (0, np.iinfo(dtype).max // 2 + 1, np.iinfo(dtype).max)
+            triples = np.array(list(product(values, repeat=3)), dtype=dtype)
+            # Offset the first frame and keep an odd sample count per frame.
+            samples = np.empty(triples.size + 1, dtype=dtype)[1:].reshape(3, -1)
+            samples[:] = triples.T
+            for shape in ((1, 27), (3, 3, 3)):
+                with self.subTest(dtype=dtype, shape=shape):
+                    stack = samples.reshape(3, *shape)
+                    actual = median_ops.median_reduce_chunk_compiled(stack)
+                    self.assertEqual(actual.dtype, dtype)
+                    np.testing.assert_array_equal(actual, np.median(stack, axis=0))
+                    if stack.ndim == 4:
+                        np.testing.assert_array_equal(
+                            median_ops.median_reduce_chunk_compiled(stack, skip_zero_rgb=True),
+                            median_ops.median_reduce_chunk_numpy(stack, skip_zero_rgb=True),
+                        )
+
     def test_median_reduce_chunk_float_nan_matches_numpy(self) -> None:
         module, reason = median_ops._load_compiled_module_result()
         if module is None:
