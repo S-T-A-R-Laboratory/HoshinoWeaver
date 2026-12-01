@@ -559,6 +559,47 @@ async def _append_async(items, value):
     items.append(value)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('dtype', 'minimum'), [(np.uint8, 1), (np.uint16, 4)])
+async def test_ground_mean_reuses_overlapping_integer_windows(monkeypatch, dtype, minimum):
+    from hoshicore.engine.build import validate_and_build_order
+    from hoshicore.engine.wiring import run_dag
+
+    dag = validate_and_build_order({
+        'inputs': {'frames': {'type': 'sequence'}},
+        'configs': {'mask': {'type': 'image'}, 'minimum': {'type': 'int'}},
+        'nodes': {'ground': {'op': 'BundleWindowMeanStackOp',
+                             'inputs': {'data': 'inputs.frames'},
+                             'configs': {'mask': 'configs.mask',
+                                         'min_contributors': 'configs.minimum'},
+                             'outputs': {'result': {'type': 'sequence'}}}},
+        'outputs': {'frames': 'ground.result'},
+    })
+    frames = [np.full((2, 3, 3), i, dtype) for i in range(7)]
+    for frame in frames:
+        frame[0, 0] = np.iinfo(dtype).max
+    mask = np.array([[True, False, True], [False, True, False]])
+
+    def unexpected_merge(*args, **kwargs):
+        raise AssertionError("ground window rebuilt full mean and variance statistics")
+
+    monkeypatch.setattr(bundle_ops.MeanMerger, 'merge', unexpected_merge)
+    outputs = await run_dag(dag, {'frames': frames}, {'minimum': minimum, 'mask': mask},
+                            progress=False)
+    assert len(outputs['frames']) == len(frames)
+    for i, window in enumerate(outputs['frames']):
+        indices = tuple(range(max(0, i - 2), min(len(frames), i + 3)))
+        if len(indices) < minimum:
+            assert window.image is None
+            assert window.status == WindowFrameStatus.INSUFFICIENT_CONTRIBUTORS
+            continue
+        assert window.contributor_indices == indices
+        expected = np.rint(np.mean([frames[j] for j in indices], axis=0)).astype(dtype)
+        expected[~mask] = 0
+        assert window.image.dtype == dtype
+        np.testing.assert_array_equal(window.image, expected)
+
+
 def test_bundle_window_identity_path_does_not_remap(monkeypatch):
     op = BundleWindowMeanStackOp("window_mean")
     op.length = 3

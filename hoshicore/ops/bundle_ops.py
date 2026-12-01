@@ -4,14 +4,14 @@ import dataclasses
 import enum
 from collections import Counter
 from functools import partial
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import cv2
 import numpy as np
 from loguru import logger
 
 from .._custom_op import median_reduce_chunk, sigma_clip_fused_chunk
-from ..component.data_container import FloatImage
+from ..component.data_container import DTYPE_UPSCALE_MAP, FloatImage
 from ..component.merger import MaxMerger, MeanMerger
 from ..component.norma.bundle import (BAAlignmentPlan, BundleAdjustmentError,
                                       BundleFrame, FrameAlignmentStatus,
@@ -128,6 +128,33 @@ def _mean_bundle_window(
     merged = merger.merged_image
     assert merged is not None
     return merged.data.astype(center.dtype)
+
+
+class _RollingIdentityMean:
+    """Keep one integer sum across overlapping windows in the same coordinates."""
+
+    def __init__(self, frame: np.ndarray) -> None:
+        self.total = np.zeros(frame.shape, dtype=DTYPE_UPSCALE_MAP[frame.dtype])
+        self.previous: dict[int, np.ndarray] = {}
+
+    def reduce(self, spec: BundleWindowSpec, images: dict[int, np.ndarray],
+               participation_mask: np.ndarray | None) -> np.ndarray:
+        for index in self.previous.keys() - images.keys():
+            self.total -= self.previous[index]
+        for index in images.keys() - self.previous.keys():
+            frame = images[index]
+            if frame.shape != self.total.shape:
+                raise ValueError("window input frames must share one image shape")
+            self.total += frame
+        self.previous = images
+
+        mean = self.total / len(images)
+        np.rint(mean, out=mean)
+        result = mean.astype(images[spec.center_index].dtype)
+        if participation_mask is not None:
+            mask = participation_mask[..., None] if result.ndim == 3 else participation_mask
+            np.multiply(result, mask, out=result)
+        return result
 
 
 def _iter_bundle_window_samples(
@@ -679,6 +706,11 @@ class _BundleWindowStackOp(BaseOp):
                        participation_mask=None):
         raise NotImplementedError
 
+    def _make_window_reducer(self, camera: Any, frame: np.ndarray, map_scale: float,
+                             configs: dict[str, Any]) -> Callable[..., np.ndarray]:
+        return partial(self._reduce_window, camera, output_size=frame.shape[:2][::-1],
+                       map_scale=map_scale, configs=configs)
+
     async def _async_execute(self, configs: dict[str, Any]) -> None:
         plan = configs.get("alignment_plan")
         window_size = int(configs.get("window_size", 5))
@@ -711,8 +743,7 @@ class _BundleWindowStackOp(BaseOp):
             self.tracker.create_bar(
                 self.name, self.length, desc=self.display_name)
 
-        output_size = ((expected_shape[1], expected_shape[0])
-                       if expected_shape is not None else None)
+        reduce_window = None
         exifs_active = self.inputs["exifs"].active
         if schedule is None:
             specs = {}
@@ -740,6 +771,7 @@ class _BundleWindowStackOp(BaseOp):
         radius = window_size // 2
 
         async def emit_center(spec: BundleWindowSpec | None) -> None:
+            nonlocal reduce_window
             center_frame, _, center_exif = frame_cache[next_center]
             if spec is None:
                 plan_frame = (plan.frame(next_center)
@@ -763,11 +795,11 @@ class _BundleWindowStackOp(BaseOp):
                     source.index: frame_cache[source.index][1]
                     for source in spec.sources
                 }
-                assert output_size is not None
+                if reduce_window is None:
+                    reduce_window = self._make_window_reducer(
+                        camera, images[spec.center_index], map_scale, configs)
                 result = await self._run_cpu(
-                    self._reduce_window, camera, spec, images, output_size,
-                    map_scale, configs,
-                    participation_mask=participation_mask)
+                    reduce_window, spec, images, participation_mask=participation_mask)
                 output = (FloatImage(data=result, dtype=center_frame.dtype)
                           if isinstance(center_frame, FloatImage) else result)
                 contributor_indices = tuple(
@@ -814,10 +846,6 @@ class _BundleWindowStackOp(BaseOp):
                 raise TypeError("window input frames must be numpy arrays or FloatImage")
             if expected_shape is None:
                 expected_shape = array.shape[:2]
-                output_size = (expected_shape[1], expected_shape[0])
-                if configured_mask is not None:
-                    participation_mask = prepare_spatial_mask(
-                        configured_mask, array.shape)
             elif array.shape[:2] != expected_shape:
                 raise ValueError(
                     f"frame {index} geometry differs from AlignmentPlan: "
@@ -1006,6 +1034,15 @@ class WindowFrameMaskedBlendOp(BaseOp):
 @register_op()
 class BundleWindowMeanStackOp(_BundleWindowStackOp):
     """Remap each BA window to its center frame and emit a masked mean."""
+
+    def _make_window_reducer(self, camera: Any, frame: np.ndarray, map_scale: float,
+                             configs: dict[str, Any]) -> Callable[..., np.ndarray]:
+        window_size = int(configs.get("window_size", 5))
+        # The masked MeanMerger stores per-pixel counts in uint16.
+        if (camera is None and frame.size and frame.dtype in (np.uint8, np.uint16)
+                and 1 < window_size <= np.iinfo(np.uint16).max):
+            return _RollingIdentityMean(frame).reduce
+        return super()._make_window_reducer(camera, frame, map_scale, configs)
 
     @staticmethod
     def _reduce_window(camera, spec, images, output_size, map_scale, configs,
