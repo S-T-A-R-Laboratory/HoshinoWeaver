@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 from typing import Callable
 
 import numpy as np
@@ -72,9 +73,11 @@ def _case_fn(
         "openmp_cpu": sigma_clip_ops.sigma_clip_fused_chunk_compiled,
         "cuda_host_io": sigma_clip_ops.sigma_clip_fused_chunk_compiled_cuda,
     }[case_name]
+    if case_name == "cuda_host_io":
+        fn = partial(fn, mean_only=args.mean_only)
 
     def run_once() -> None:
-        _ = fn(
+        output = fn(
             stack,
             args.rej_high,
             args.rej_low,
@@ -83,6 +86,7 @@ def _case_fn(
             skip_zero_rgb=args.skip_zero_rgb,
             channels=args.channels,
         )
+        sigma_clip_ops._fused_output(output, args.mean_only)
 
     return run_once
 
@@ -97,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mask-drop-rate", type=float, default=0.05)
     parser.add_argument("--rej-high", type=float, default=3.0)
     parser.add_argument("--rej-low", type=float, default=3.0)
+    parser.add_argument("--mean-only", action="store_true")
     parser.add_argument("--max-iter", type=int, default=5)
     parser.add_argument(
         "--skip-zero-rgb",
@@ -150,6 +155,7 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             "dtype": args.dtype,
             "mask_drop_rate": args.mask_drop_rate,
             "skip_zero_rgb": args.skip_zero_rgb,
+            "mean_only": args.mean_only,
             "warmup": args.warmup,
             "repeat": args.repeat,
         },

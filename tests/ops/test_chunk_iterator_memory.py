@@ -9,12 +9,12 @@ import pytest
 import yaml
 
 from hoshicore._custom_op import _dispatch
+from hoshicore._custom_op.ops import sigma_clip as sigma_kernels
 from hoshicore._custom_op.ops.median import median_reduce_chunk_numpy
 from hoshicore.component.data_container import FastGaussianParam
 from hoshicore.component.frame_buffer import MemoryFrameBuffer
 from hoshicore.engine.build import validate_and_build_order
 from hoshicore.engine.wiring import run_dag
-from hoshicore.ops import sigma_clip_ops
 from hoshicore.ops.sigma_clip_ops import (
     HuberMeanIteratorOp, MedianReduceOp, SigmaClipFusedChunkOp, SigmaClipIteratorOp,
 )
@@ -25,8 +25,11 @@ REDUCERS = [SigmaClipIteratorOp, SigmaClipFusedChunkOp,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('ports', [('result',), ('statistics',), ('result', 'statistics')])
-async def test_fused_chunks_materialize_only_subscribed_outputs(monkeypatch, ports):
+@pytest.mark.parametrize(('ports', 'backend'), [
+    (('result',), 'numpy'), (('result',), 'cpu'),
+    (('statistics',), None), (('result', 'statistics'), None),
+])
+async def test_fused_chunks_materialize_only_subscribed_outputs(monkeypatch, ports, backend):
     path = Path(__file__).resolve().parents[2] / 'hoshicore/dag/base/sigma_clip_fused.yaml'
     spec = yaml.safe_load(path.read_text(encoding='utf-8'))
     spec['outputs'] = {port: spec['outputs'][port] for port in ports}
@@ -34,15 +37,23 @@ async def test_fused_chunks_materialize_only_subscribed_outputs(monkeypatch, por
     frame = np.tile(np.array([1, 2, 7], dtype=np.uint16), (5, 2, 1))
     mask = np.ones(frame.shape[:2], bool)
     mask[-1] = False
-    kernel = sigma_clip_ops.custom_sigma_clip_fused_chunk
-    previous_stats = []
+    stats_refs = []
+    if backend is not None:
+        monkeypatch.setattr(_dispatch, '_backend_preference_override', backend)
+        if backend == 'cpu' and not sigma_kernels._select_sigma_clip_fused_chunk_backend('cpu').native:
+            pytest.skip('compiled CPU sigma clip unavailable')
+        name = ('sigma_clip_fused_chunk_numpy' if backend == 'numpy'
+                else 'sigma_clip_fused_chunk_compiled')
+        kernel = getattr(sigma_kernels, name)
 
-    def observe_kernel(*args, **kwargs):
-        if 'statistics' not in ports:
-            assert all(ref() is None for ref in previous_stats)
-        arrays = kernel(*args, **kwargs)
-        previous_stats[:] = [weakref.ref(array) for array in arrays]
-        return arrays
+        def observe_stats(*args, **kwargs):
+            assert all(ref() is None for ref in stats_refs)
+            stats = kernel(*args, **kwargs)
+            assert isinstance(stats, tuple) and len(stats) == 3
+            stats_refs.extend(weakref.ref(array) for array in stats)
+            return stats
+
+        monkeypatch.setattr(sigma_kernels, name, observe_stats)
 
     wrap = SigmaClipFusedChunkOp._wrap_output
 
@@ -50,12 +61,12 @@ async def test_fused_chunks_materialize_only_subscribed_outputs(monkeypatch, por
         assert (result is not None) == ('result' in ports)
         if 'statistics' not in ports:
             assert not op._chunk_states
-            assert all(ref() is None for ref in previous_stats)
+            assert len(stats_refs) == 3 * 3  # three statistics per chunk, three chunks
+            assert all(ref() is None for ref in stats_refs)
         payload = wrap(op, result, configs)
         assert set(payload) == set(ports)
         return payload
 
-    monkeypatch.setattr(sigma_clip_ops, 'custom_sigma_clip_fused_chunk', observe_kernel)
     monkeypatch.setattr(SigmaClipFusedChunkOp, '_wrap_output', observe_wrap)
     if 'result' not in ports:
         unexpected_mean = Mock(side_effect=AssertionError("unsubscribed mean image"))

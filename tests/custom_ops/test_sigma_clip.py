@@ -370,6 +370,27 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
         np.testing.assert_allclose(c_sum, n_sum, rtol=1e-10)
         np.testing.assert_allclose(c_sq, n_sq, rtol=1e-10)
 
+    def test_cuda_mean_only_rounding_and_workspace(self) -> None:
+        module = self._compiled_module()
+        if not build_info().get("cuda") or not module.cuda_memory_info().get("available"):
+            self.skipTest("CUDA sigma clip runtime unavailable")
+        self.addCleanup(module.clear_cuda_host_io_cache)
+        for dtype in (np.uint8, np.uint16):
+            stack = np.array([[1, 2, 7, 0, 0, 0], [2, 3, 8, 4, 5, 6]], dtype=dtype)
+            mask = np.ones_like(stack, dtype=np.uint8)
+            mask[:, 4] = 0
+            module.clear_cuda_host_io_cache()
+            with mock.patch.object(sigma_clip_chunk_ops, "_run_admitted_cuda",
+                                   wraps=sigma_clip_chunk_ops._run_admitted_cuda) as admitted:
+                mean = sigma_clip_chunk_ops.sigma_clip_fused_chunk_compiled_cuda(
+                    stack, 0., 0., mask=mask, skip_zero_rgb=True, channels=3,
+                    mean_only=True)
+            np.testing.assert_array_equal(mean, [2, 2, 8, 4, 0, 6])
+            self.assertEqual(mean.dtype, np.float64)
+            expected = stack.nbytes + mask.nbytes + mean.nbytes
+            self.assertEqual(admitted.call_args.args[0].peak_device_bytes, expected)
+            self.assertEqual(module.cuda_host_io_cache_info()["last_device_peak_bytes"], expected)
+
     def test_sigma_clip_fused_chunk_cuda_runtime_falls_back_to_cpu(self) -> None:
         """Public fused dispatch falls back to CPU when CUDA runtime is unavailable."""
         stack = np.arange(24, dtype=np.uint16).reshape(4, 6)
@@ -686,7 +707,8 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
     def test_sigma_clip_fused_chunk_typed_resource_error_falls_back_to_cpu(
         self,
     ) -> None:
-        stack = np.arange(24, dtype=np.uint16).reshape(4, 6)
+        self._compiled_module()
+        stack = np.arange(10, dtype=np.uint16).reshape(2, 5)
         cuda_selection = backend_registry.BackendSelection(
             backend_registry.BackendCandidate(
                 "sigma_clip_fused_chunk",
@@ -703,12 +725,6 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
             ),
             mock.Mock(),
         )
-        expected = (
-            np.full(6, 10.0, dtype=np.float64),
-            np.full(6, 20.0, dtype=np.float64),
-            np.full(6, 4, dtype=np.uint32),
-        )
-
         with mock.patch.object(
             sigma_clip_chunk_ops,
             "_resolve_backend",
@@ -729,11 +745,11 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
                     with mock.patch.object(
                         sigma_clip_chunk_ops,
                         "sigma_clip_fused_chunk_compiled",
-                        return_value=expected,
+                        wraps=sigma_clip_chunk_ops.sigma_clip_fused_chunk_compiled,
                     ) as cpu_backend:
-                        result = sigma_clip_chunk_ops.sigma_clip_fused_chunk(stack)
+                        result = sigma_clip_chunk_ops.sigma_clip_fused_chunk(stack, mean_only=True)
 
-        self.assertIs(result, expected)
+        np.testing.assert_array_equal(result, np.rint(stack.mean(axis=0)))
         resource_resolver.assert_called_once()
         cpu_backend.assert_called_once()
 

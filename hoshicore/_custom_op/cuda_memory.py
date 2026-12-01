@@ -473,6 +473,7 @@ def cuda_chunk_memory_model(
     dtype_bytes: int,
     include_mask: bool = True,
     include_weights: bool = True,
+    mean_only: bool = False,
 ) -> CudaChunkMemoryModel:
     if min(n_frames, row_bytes, dtype_bytes) <= 0:
         raise ValueError("CUDA chunk memory model requires positive inputs")
@@ -482,20 +483,21 @@ def cuda_chunk_memory_model(
     items_per_row = row_bytes // dtype_bytes
     float64_row = items_per_row * 8
     if logical_op == "sigma_clip_fused_chunk":
+        output_bytes = float64_row if mean_only else 3 * float64_row
         mask_bytes = n_frames * items_per_row if include_mask else 0
         return CudaChunkMemoryModel(
             logical_op=logical_op,
             host_bytes_per_row=(
                 3 * n_frames * row_bytes
                 + n_frames * items_per_row
-                + 3 * float64_row
+                + output_bytes
             ),
             device_bytes_per_row=(
-                n_frames * row_bytes + mask_bytes + 3 * float64_row
+                n_frames * row_bytes + mask_bytes + output_bytes
             ),
             confidence="exact",
             reason=(
-                "stack, optional mask, and three float64 output planes; "
+                "stack, optional mask, and requested float64 output planes; "
                 "planner host cost also includes source and stacked chunks"
             ),
         )

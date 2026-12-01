@@ -135,6 +135,7 @@ def _mock_cuda_backend(
     logical_op: str,
     *,
     cpu_available: bool = False,
+    module: object | None = None,
 ) -> None:
     candidate = backend_registry.BackendCandidate(
         logical_op,
@@ -149,7 +150,7 @@ def _mock_cuda_backend(
         f"{logical_op}_cpu",
     )
     selection = backend_registry.BackendSelection(
-        candidate, object(), reason_code="selected_native")
+        candidate, module if module is not None else object(), reason_code="selected_native")
     cpu_selection = backend_registry.BackendSelection(
         cpu_candidate, object(), reason_code="selected_native")
 
@@ -406,31 +407,32 @@ def test_runtime_planner_rejects_invalid_cuda_total_bytes(tmp_path, monkeypatch,
         )
 
 
-def test_runtime_planner_uses_registered_cuda_device_cost(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("ports", "has_mean_kernel", "expected_rows"), [
+    (("result",), True, 64),
+    (("result",), False, 48),
+    (("statistics",), True, 48),
+    (("result", "statistics"), True, 48),
+])
+def test_runtime_planner_uses_registered_cuda_device_cost(
+        tmp_path, monkeypatch, ports, has_mean_kernel, expected_rows):
     path = tmp_path / "frame.tif"
     tifffile.imwrite(str(path), np.zeros((512, 10), dtype=np.uint16))
     monkeypatch.delenv("HNW_CUSTOM_OPS_FALLBACK", raising=False)
-    n_frames = 4
-    row_bytes = 10 * 2
-    dtype_bytes = 2
-    model = cuda_memory.cuda_chunk_memory_model(
-        "sigma_clip_fused_chunk",
-        n_frames=n_frames,
-        row_bytes=row_bytes,
-        dtype_bytes=dtype_bytes,
-    )
-    _mock_available_memory(
-        monkeypatch, budget=model.host_bytes_per_row * 128)
-    _mock_cuda_memory(
-        monkeypatch, budget=model.device_bytes_per_row * 64)
-    _mock_cuda_backend(monkeypatch, "sigma_clip_fused_chunk")
+    n_frames = 32
+    # Allow 64 rows of uint16 frames, uint8 masks and one float64 output.
+    _mock_cuda_memory(monkeypatch, budget=64 * 10 * (n_frames * (2 + 1) + 8))
+    _mock_available_memory(monkeypatch, budget=1 << 30)
+    symbols = ["sigma_clip_fused_chunk_cuda"]
+    if has_mean_kernel:
+        symbols.append("sigma_clip_fused_chunk_mean_cuda")
+    _mock_cuda_backend(monkeypatch, "sigma_clip_fused_chunk", module=mock.Mock(spec=symbols))
     dag = ValidatedDag(
         nodes={
             "chunk": {"op": "SigmaClipFusedChunkOp", "configs": {}},
         },
         global_inputs={},
         global_configs={},
-        output_links={},
+        output_links={port: f"chunk.{port}" for port in ports},
         node_deps={},
         exec_order=["chunk"],
     )
@@ -443,7 +445,7 @@ def test_runtime_planner_uses_registered_cuda_device_cost(tmp_path, monkeypatch)
         preflight_report=_report(),
     )
 
-    assert plan.config_overrides["chunk_rows"] == 64
+    assert plan.config_overrides["chunk_rows"] == expected_rows
 
 
 def test_runtime_planner_ignores_unavailable_cuda_budget(tmp_path, monkeypatch):

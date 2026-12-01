@@ -582,18 +582,22 @@ class SigmaClipFusedChunkOp(ChunkIteratorBaseOp):
             ).copy()
 
         # Call fused kernel (computes mean + iterative clip)
-        acc_sum, acc_sq, acc_n = custom_sigma_clip_fused_chunk(
+        subscribed = self._subscribed_outputs()
+        mean_only = 'statistics' not in subscribed
+        output = custom_sigma_clip_fused_chunk(
             stack_2d, self._configs['rej_high'], self._configs['rej_low'],
             self._configs['max_iter'], mask=chunk_mask,
-            skip_zero_rgb=is_rgb, channels=channels)
+            skip_zero_rgb=is_rgb, channels=channels, mean_only=mean_only)
 
         chunk_shape = first_data.shape
-        subscribed = self._subscribed_outputs()
-        if 'result' in subscribed:
-            state['result'] = FastGaussianParam.rounded_mean(acc_sum, acc_n).reshape(chunk_shape)
-        if 'statistics' in subscribed:
+        if mean_only:
+            state['result'] = output.reshape(chunk_shape)
+        else:
+            acc_sum, acc_sq, acc_n = output
             state['statistics'] = (acc_sum.reshape(chunk_shape), acc_sq.reshape(chunk_shape),
                                    acc_n.reshape(chunk_shape))
+            if 'result' in subscribed:
+                state['result'] = FastGaussianParam.rounded_mean(acc_sum, acc_n).reshape(chunk_shape)
         state['_done'] = True
 
     def _merge_chunk(self, state, chunk_data, chunk_weight, frame_idx):

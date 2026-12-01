@@ -286,21 +286,16 @@ def _sigma_clip_bundle_window(
         masks[..., None], stack.shape))
     flat_masks = np.ascontiguousarray(expanded_masks.reshape(len(stack), -1),
                                       dtype=np.uint8)
-    accepted_sum, _, accepted_n = sigma_clip_fused_chunk(
+    mean = sigma_clip_fused_chunk(
         flat_stack,
         rej_high=rej_high,
         rej_low=rej_low,
         max_iter=max_iter,
         mask=flat_masks,
         channels=channels,
+        mean_only=True,
     )
-    mean = np.divide(
-        accepted_sum,
-        accepted_n,
-        out=np.zeros_like(accepted_sum),
-        where=accepted_n > 0,
-    ).reshape(stack.shape[1:])
-    return np.rint(mean).clip(0, np.iinfo(stack.dtype).max).astype(stack.dtype)
+    return mean.reshape(stack.shape[1:]).astype(stack.dtype)
 
 
 @register_op()

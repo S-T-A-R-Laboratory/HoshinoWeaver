@@ -17,6 +17,7 @@ from hoshicore._custom_op.backend_registry import run_with_accelerator_fallback
 from hoshicore._custom_op.backend_registry import resolve_backend as _resolve_backend
 from hoshicore._custom_op.cuda_memory import cuda_chunk_memory_model
 from hoshicore._custom_op.cuda_memory import run_admitted_cuda as _run_admitted_cuda
+from hoshicore.component.data_container import FastGaussianParam
 
 
 _debug_log = partial(debug_log, "sigma_clip")
@@ -242,6 +243,13 @@ def sigma_clip_iterative_chunk(
 # --- Fused variant: mean + iterative clip in one call ---
 
 
+def _fused_output(output: tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray,
+                  mean_only: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray:
+    if mean_only and isinstance(output, tuple):
+        return FastGaussianParam.rounded_mean(output[0], output[2])
+    return output
+
+
 def sigma_clip_fused_chunk_numpy(
     stack: np.ndarray,
     rej_high: float = 3.0,
@@ -350,6 +358,11 @@ def sigma_clip_fused_chunk_compiled(
                                          skip_zero_rgb, channels)
 
 
+def sigma_clip_cuda_mean_kernel(module: object) -> Callable[..., np.ndarray] | None:
+    kernel = getattr(module, "sigma_clip_fused_chunk_mean_cuda", None)
+    return kernel if callable(kernel) else None
+
+
 def sigma_clip_fused_chunk_compiled_cuda(
     stack: np.ndarray,
     rej_high: float = 3.0,
@@ -358,24 +371,28 @@ def sigma_clip_fused_chunk_compiled_cuda(
     mask: np.ndarray | None = None,
     skip_zero_rgb: bool = False,
     channels: int = 1,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    *,
+    mean_only: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray:
     """Compiled CUDA host-in/out backend."""
     module, _ = _load_compiled_module_result()
     if module is None or not hasattr(module, "sigma_clip_fused_chunk_cuda"):
         raise RuntimeError("compiled CUDA custom op backend is unavailable")
     stack_arr, mask_arr = _validate_fused_inputs(
         stack, mask, skip_zero_rgb, channels)
+    mean_kernel = sigma_clip_cuda_mean_kernel(module) if mean_only else None
     model = cuda_chunk_memory_model(
         "sigma_clip_fused_chunk",
         n_frames=stack_arr.shape[0],
         row_bytes=stack_arr.shape[1] * stack_arr.dtype.itemsize,
         dtype_bytes=stack_arr.dtype.itemsize,
         include_mask=mask_arr is not None,
+        mean_only=mean_kernel is not None,
     )
     # The flattened plane is one modeled row, so estimate(1) covers this chunk.
-    return _run_admitted_cuda(
+    output = _run_admitted_cuda(
         model.estimate(1),
-        module.sigma_clip_fused_chunk_cuda,
+        mean_kernel or module.sigma_clip_fused_chunk_cuda,
         stack_arr,
         rej_high,
         rej_low,
@@ -384,6 +401,7 @@ def sigma_clip_fused_chunk_compiled_cuda(
         skip_zero_rgb,
         channels,
     )
+    return output if mean_kernel is not None else _fused_output(output, mean_only)
 
 
 def _select_sigma_clip_fused_chunk_backend(
@@ -401,11 +419,12 @@ def _select_sigma_clip_fused_chunk_backend(
 
 def _sigma_clip_fused_chunk_backend(
     selection: BackendSelection,
-) -> tuple[str, Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray]]]:
+    *, mean_only: bool,
+) -> tuple[str, Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray]]:
     if not selection.native or selection.candidate is None:
         return "numpy", sigma_clip_fused_chunk_numpy
     if selection.candidate.kernel_name == "sigma_clip_fused_chunk_cuda":
-        return "cuda", sigma_clip_fused_chunk_compiled_cuda
+        return "cuda", partial(sigma_clip_fused_chunk_compiled_cuda, mean_only=mean_only)
     if selection.candidate.kernel_name == "sigma_clip_fused_chunk":
         return "cpu", sigma_clip_fused_chunk_compiled
     raise RuntimeError(
@@ -421,7 +440,9 @@ def sigma_clip_fused_chunk(
     mask: np.ndarray | None = None,
     skip_zero_rgb: bool = False,
     channels: int = 1,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    *,
+    mean_only: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray:
     """Fused mean + iterative sigma clip on a 2D chunk stack.
 
     Args:
@@ -434,16 +455,17 @@ def sigma_clip_fused_chunk(
         channels: number of channels (needed since data is flattened)
 
     Returns:
-        (accepted_sum, accepted_sq, accepted_n) as float64 arrays
+        Rounded float64 mean if mean_only, otherwise (accepted_sum, accepted_sq, accepted_n).
     """
     selection = _select_sigma_clip_fused_chunk_backend(_fallback_preference())
-    return run_with_accelerator_fallback(
+    output = run_with_accelerator_fallback(
         "sigma_clip_fused_chunk",
         selection,
-        _sigma_clip_fused_chunk_backend,
+        partial(_sigma_clip_fused_chunk_backend, mean_only=mean_only),
         lambda entry: entry(
             stack, rej_high, rej_low, max_iter, mask,
             skip_zero_rgb, channels),
         load_module=_load_compiled_module_result,
         log=_debug_log,
     )
+    return _fused_output(output, mean_only)

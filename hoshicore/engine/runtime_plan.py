@@ -13,9 +13,10 @@ from .._custom_op._dispatch import fallback_preference
 from .._custom_op.backend_registry import BackendDecision, resolve_backend
 from .._custom_op.cuda_memory import cuda_chunk_memory_model
 from .._custom_op.cuda_memory import cuda_usable_memory_bytes
+from .._custom_op.ops.sigma_clip import sigma_clip_cuda_mean_kernel
 from ..component.image_io import peek_shape
 from ..ops.base import BaseOp
-from .build import ValidatedDag
+from .build import ValidatedDag, _iter_node_src_links
 from .preflight import PreflightReport, host_memory_budget_bytes
 from .registry import REGISTERED_OP
 
@@ -43,6 +44,7 @@ class RuntimePlan:
 class _ChunkPlannedNode:
     node_name: str
     op_cls: type[BaseOp]
+    mean_only: bool = False
 
 
 def plan_runtime(
@@ -59,9 +61,8 @@ def plan_runtime(
 
     registry = op_registry or REGISTERED_OP
     cuda_probe = _cached_cuda_probe()
-    backend_hints = _resolve_backend_hints(dag, registry, cuda_probe)
+    backend_hints, chunk_ops = _resolve_planned_ops(dag, registry, cuda_probe)
     base_plan = RuntimePlan(backend_hints=backend_hints)
-    chunk_ops = _find_chunk_planned_ops(dag, registry)
     if not chunk_ops:
         return base_plan
 
@@ -115,26 +116,15 @@ def _planner_enabled(value: Any) -> bool:
     return bool(value)
 
 
-def _find_chunk_planned_ops(
-    dag: ValidatedDag,
-    registry: dict[str, type[BaseOp]],
-) -> list[_ChunkPlannedNode]:
-    chunk_ops: list[_ChunkPlannedNode] = []
-    for node_name in dag.exec_order:
-        node_spec = dag.nodes[node_name]
-        op_cls = registry.get(node_spec["op"])
-        if op_cls is None:
-            continue
-        if getattr(op_cls, "CHUNK_PLANNED", False):
-            chunk_ops.append(_ChunkPlannedNode(node_name, op_cls))
-    return chunk_ops
-
-
-def _resolve_backend_hints(
+def _resolve_planned_ops(
     dag: ValidatedDag,
     registry: dict[str, type[BaseOp]],
     cuda_probe: CudaProbe,
-) -> dict[str, BackendDecision]:
+) -> tuple[dict[str, BackendDecision], list[_ChunkPlannedNode]]:
+    used_links = {link.strip() for link in dag.output_links.values()}
+    used_links.update(src.strip() for name in dag.exec_order
+                      for _, src in _iter_node_src_links(dag.nodes[name]))
+    chunk_ops: list[_ChunkPlannedNode] = []
     hints: dict[str, BackendDecision] = {}
     preference = fallback_preference()
     for node_name in dag.exec_order:
@@ -143,15 +133,18 @@ def _resolve_backend_hints(
         if op_cls is None:
             continue
         logical_op = getattr(op_cls, "BACKEND_LOGICAL_OP", None)
-        if not logical_op:
-            continue
-        selection = resolve_backend(
-            logical_op,
-            preference,
-            cuda_probe=cuda_probe,
-        )
-        hints[node_name] = selection.decision or selection.to_decision(logical_op)
-    return hints
+        mean_only = False
+        if logical_op:
+            selection = resolve_backend(logical_op, preference, cuda_probe=cuda_probe)
+            hints[node_name] = selection.decision or selection.to_decision(logical_op)
+            mean_only = (logical_op == "sigma_clip_fused_chunk"
+                         and selection.backend == "cuda_host_io"
+                         and f"{node_name}.result" in used_links
+                         and f"{node_name}.statistics" not in used_links
+                         and sigma_clip_cuda_mean_kernel(selection.module) is not None)
+        if getattr(op_cls, "CHUNK_PLANNED", False):
+            chunk_ops.append(_ChunkPlannedNode(node_name, op_cls, mean_only))
+    return hints, chunk_ops
 
 
 def _cached_cuda_probe() -> CudaProbe:
@@ -326,6 +319,7 @@ def _cuda_chunk_device_cost(
                 n_frames=n_frames,
                 row_bytes=row_bytes,
                 dtype_bytes=dtype_bytes,
+                mean_only=chunk_op.mean_only,
             )
         except KeyError:
             # Compatibility for third-party chunk Ops until they declare a
