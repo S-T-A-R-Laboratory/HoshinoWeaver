@@ -333,6 +333,16 @@ class TestFilterMedianCustomOps(CustomOpsTestCase):
             expected = filter_ops.median_filter_2d_numpy(image, 7)
             np.testing.assert_array_equal(got, expected)
 
+    def test_median_filter_2d_uint16_13x13_rank_and_borders(self) -> None:
+        image = ((np.indices((13, 15)).sum(axis=0) % 2) * 65535).astype(np.uint16)
+        # The central window around (6, 6) has 84 zeros, this sample, and 84 maxima.
+        image[6, 6] = 0x8F37
+        narrow = np.array([[0, 0, 65535]], dtype=np.uint16)
+        for source in (image, narrow):
+            expected = _naive_median_filter_2d(source, 13)
+            got = filter_ops.median_filter_2d_compiled(source, 13)
+            np.testing.assert_array_equal(got, expected)
+
     def test_median_filter_2d_uint16_small_kernel_matches_opencv(self) -> None:
         rng = np.random.default_rng(789)
         for shape in ((11, 13), (9, 10, 1), (9, 10, 3)):
