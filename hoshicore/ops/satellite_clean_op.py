@@ -279,7 +279,7 @@ class SatelliteCleanOp(BaseOp):
         h, w = center.original.shape[:2]
 
         samples = [center.original]
-        ground_mask = (mask == 0).astype(np.uint8) if mask is not None else None
+        ground_mask = mask == 0 if mask is not None else None
         for pos in range(len(buffer)):
             if pos == center_pos:
                 continue
@@ -288,12 +288,17 @@ class SatelliteCleanOp(BaseOp):
                 buffer[pos].geo, center.geo, R)
             if H is None:
                 continue
+            original = buffer[pos].original
             aligned = cv2.warpPerspective(
-                buffer[pos].original, H, (w, h),
+                original, H, (w, h),
                 borderMode=cv2.BORDER_REPLICATE)
             if ground_mask is not None:
-                # Every frame uses the same sky/ground choice at each output pixel.
-                cv2.copyTo(buffer[pos].original, ground_mask, aligned)
+                if original.dtype.isnative:
+                    cv2.copyTo(original, ground_mask.view(np.uint8), aligned)
+                else:
+                    # FITS samples may need byte swapping into OpenCV's native-endian output.
+                    where = ground_mask[..., None] if aligned.ndim == 3 else ground_mask
+                    np.copyto(aligned, original, where=where)
             samples.append(aligned)
 
         if len(samples) == 1:

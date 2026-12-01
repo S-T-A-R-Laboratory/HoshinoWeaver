@@ -237,10 +237,12 @@ class TestProcessCenter:
         ((13, 19, 3), np.uint16, False),
         ((13, 19), np.uint8, True),
         ((13, 19, 4), np.float32, False),
+        ((13, 19), np.dtype(np.float32).newbyteorder('S'), False),
+        ((13, 19, 3), np.dtype(np.float32).newbyteorder('S'), False),
     ])
     def test_masked_window_matches_two_medians_with_one_reduction(
             self, monkeypatch: pytest.MonkeyPatch, shape: tuple[int, ...],
-            dtype: type[np.generic], broken_link: bool) -> None:
+            dtype: type[np.generic] | np.dtype, broken_link: bool) -> None:
         rng = np.random.default_rng(24)
         frames = [rng.integers(0, 250, shape).astype(dtype) for _ in range(3)]
         if dtype == np.float32:
@@ -263,7 +265,7 @@ class TestProcessCenter:
         reduce = Mock(wraps=satellite_clean_op.median_reduce_chunk)
         monkeypatch.setattr(satellite_clean_op, 'median_reduce_chunk', reduce)
         actual = SatelliteCleanOp._process_center(buffer, 1, mask)
-        assert actual.dtype == dtype
+        assert actual.dtype == expected.dtype
         np.testing.assert_array_equal(actual, expected)
         reduce.assert_called_once()
         for frame, original in zip(frames, originals):
