@@ -263,6 +263,127 @@ py::tuple sigma_clip_iterative_chunk_dispatch(
     return py::make_tuple(out_sum, out_sq, out_n);
 }
 
+struct ClipStats {
+    double sum, square_sum, count;
+
+    void add(double value) {
+        sum += value;
+        square_sum += value * value;
+        count += 1.0;
+    }
+};
+
+// Continue clipping only when the accepted set changed and is nonempty.
+inline bool update_accepted(const ClipStats& total, const ClipStats& rejected, double& sum,
+                            double& square_sum, double& count) {
+    const ClipStats next{total.sum - rejected.sum, total.square_sum - rejected.square_sum,
+                         total.count - rejected.count};
+    if (next.count == count && next.sum == sum && next.square_sum == square_sum) {
+        return false;
+    }
+    const bool all_rejected = next.count <= 0.0;
+    const auto& accepted = all_rejected ? total : next;
+    sum = accepted.sum;
+    square_sum = accepted.square_sum;
+    count = accepted.count;
+    return !all_rejected;
+}
+
+template <bool HasMask, typename T, typename Visit>
+inline void scan_rgb_tile(const T* stack, const uint8_t* mask, ssize_t n_frames, ssize_t plane_size,
+                          ssize_t offset, ssize_t samples, Visit visit) {
+    for (ssize_t frame = 0; frame < n_frames; ++frame) {
+        const auto start = frame * plane_size + offset;
+        const T* row = stack + start;
+        const uint8_t* valid = HasMask ? mask + start : nullptr;
+        for (ssize_t pixel = 0; pixel < samples; pixel += 3) {
+            if ((row[pixel] | row[pixel + 1] | row[pixel + 2]) == 0) {
+                continue;
+            }
+            for (ssize_t channel = 0; channel < 3; ++channel) {
+                const auto i = pixel + channel;
+                if (!HasMask || valid[i]) {
+                    visit(i, static_cast<double>(row[i]));
+                }
+            }
+        }
+    }
+}
+
+template <bool HasMask, typename T>
+void sigma_clip_fused_rgb_tiles(const T* stack, const uint8_t* mask, ssize_t n_frames,
+                                ssize_t plane_size, double rej_high, double rej_low, int max_iter,
+                                double* out_sum, double* out_sq, double* out_n) {
+    // A worker keeps all clipping passes for 128 complete RGB pixels in local storage.
+    constexpr ssize_t tile_samples = 128 * 3;
+    const ssize_t tile_count = (plane_size - 1) / tile_samples + 1;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+    for (ssize_t tile = 0; tile < tile_count; ++tile) {
+        const ssize_t offset = tile * tile_samples;
+        const ssize_t samples = std::min(tile_samples, plane_size - offset);
+        ClipStats total[tile_samples]{};
+        ClipStats current[tile_samples];
+        ClipStats rejected[tile_samples];
+        double low[tile_samples], high[tile_samples];
+        bool converged[tile_samples]{};
+
+        scan_rgb_tile<HasMask>(stack, mask, n_frames, plane_size, offset, samples,
+                               [&](ssize_t i, double value) { total[i].add(value); });
+        std::copy_n(total, samples, current);
+        for (int iter = 0; iter < max_iter; ++iter) {
+            bool active = false;
+            for (ssize_t i = 0; i < samples; ++i) {
+                const auto& cur = current[i];
+                if (converged[i] || cur.count <= 1.0) {
+                    converged[i] = true;
+                    // The frame scan then accepts every value for an inactive channel.
+                    low[i] = 0.0;
+                    high[i] = static_cast<double>(std::numeric_limits<T>::max());
+                } else {
+                    const double mu = cur.sum / cur.count;
+                    const double var =
+                        (cur.square_sum - cur.sum * cur.sum / cur.count) / (cur.count - 1.0);
+                    const double std_val = std::sqrt(std::fmax(var, 0.0));
+                    high[i] = std::fmin(std::floor(mu + std_val * rej_high),
+                                        static_cast<double>(std::numeric_limits<T>::max()));
+                    low[i] = std::fmax(std::ceil(mu - std_val * rej_low), 0.0);
+                    active = true;
+                }
+            }
+            if (!active) {
+                break;
+            }
+            std::fill_n(rejected, samples, ClipStats{});
+            scan_rgb_tile<HasMask>(stack, mask, n_frames, plane_size, offset, samples,
+                                   [&](ssize_t i, double value) {
+                                       if (value < low[i] || value > high[i]) {
+                                           rejected[i].add(value);
+                                       }
+                                   });
+            bool changed = false;
+            for (ssize_t i = 0; i < samples; ++i) {
+                if (!converged[i]) {
+                    auto& cur = current[i];
+                    const bool needs_next_pass =
+                        update_accepted(total[i], rejected[i], cur.sum, cur.square_sum, cur.count);
+                    converged[i] = !needs_next_pass;
+                    changed |= needs_next_pass;
+                }
+            }
+            if (!changed) {
+                break;
+            }
+        }
+        for (ssize_t i = 0; i < samples; ++i) {
+            out_sum[offset + i] = current[i].sum;
+            out_sq[offset + i] = current[i].square_sum;
+            out_n[offset + i] = current[i].count;
+        }
+    }
+}
+
 // --- Fused variant: computes mean FGP internally then iterative clip ---
 
 template <typename T>
@@ -328,6 +449,24 @@ void sigma_clip_fused_chunk_kernel(
         rej_low, max_iter, mask, out_sum, out_sq, out_n, skip_zero_rgb, channels);
 }
 
+template <typename T>
+void run_fused_chunk(const T* stack, ssize_t n_frames, ssize_t plane_size, double rej_high,
+                     double rej_low, int max_iter, const uint8_t* mask, double* out_sum,
+                     double* out_sq, double* out_n, bool skip_zero_rgb, ssize_t channels) {
+    if (skip_zero_rgb && channels == 3) {
+        if (mask) {
+            sigma_clip_fused_rgb_tiles<true>(stack, mask, n_frames, plane_size, rej_high, rej_low,
+                                             max_iter, out_sum, out_sq, out_n);
+        } else {
+            sigma_clip_fused_rgb_tiles<false>(stack, nullptr, n_frames, plane_size, rej_high,
+                                              rej_low, max_iter, out_sum, out_sq, out_n);
+        }
+        return;
+    }
+    sigma_clip_fused_chunk_kernel(stack, n_frames, plane_size, rej_high, rej_low, max_iter, mask,
+                                  out_sum, out_sq, out_n, skip_zero_rgb, channels);
+}
+
 py::tuple sigma_clip_fused_chunk_dispatch(const py::array& stack, double rej_high, double rej_low,
                                           int max_iter, const py::object& mask_obj,
                                           bool skip_zero_rgb, ssize_t channels) {
@@ -383,21 +522,21 @@ py::tuple sigma_clip_fused_chunk_dispatch(const py::array& stack, double rej_hig
             stack.cast<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>();
         auto stack_info = stack_arr.request();
         py::gil_scoped_release release;
-        sigma_clip_fused_chunk_kernel<uint8_t>(
-            static_cast<const uint8_t*>(stack_info.ptr), n_frames, plane_size, rej_high, rej_low,
-            max_iter, mask_ptr, static_cast<double*>(out_sum_info.ptr),
-            static_cast<double*>(out_sq_info.ptr), static_cast<double*>(out_n_info.ptr),
-            skip_zero_rgb, channels);
+        run_fused_chunk<uint8_t>(static_cast<const uint8_t*>(stack_info.ptr), n_frames, plane_size,
+                                 rej_high, rej_low, max_iter, mask_ptr,
+                                 static_cast<double*>(out_sum_info.ptr),
+                                 static_cast<double*>(out_sq_info.ptr),
+                                 static_cast<double*>(out_n_info.ptr), skip_zero_rgb, channels);
     } else if (py::isinstance<py::array_t<uint16_t>>(stack)) {
         auto stack_arr =
             stack.cast<py::array_t<uint16_t, py::array::c_style | py::array::forcecast>>();
         auto stack_info = stack_arr.request();
         py::gil_scoped_release release;
-        sigma_clip_fused_chunk_kernel<uint16_t>(
-            static_cast<const uint16_t*>(stack_info.ptr), n_frames, plane_size, rej_high, rej_low,
-            max_iter, mask_ptr, static_cast<double*>(out_sum_info.ptr),
-            static_cast<double*>(out_sq_info.ptr), static_cast<double*>(out_n_info.ptr),
-            skip_zero_rgb, channels);
+        run_fused_chunk<uint16_t>(static_cast<const uint16_t*>(stack_info.ptr), n_frames,
+                                  plane_size, rej_high, rej_low, max_iter, mask_ptr,
+                                  static_cast<double*>(out_sum_info.ptr),
+                                  static_cast<double*>(out_sq_info.ptr),
+                                  static_cast<double*>(out_n_info.ptr), skip_zero_rgb, channels);
     } else {
         throw std::invalid_argument(
             "sigma_clip_fused_chunk: unsupported stack dtype; expected uint8/uint16");

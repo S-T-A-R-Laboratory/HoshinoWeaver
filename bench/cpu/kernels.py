@@ -119,6 +119,7 @@ SIGMA_CHUNK_CASE_NAMES = {
     "sigma_clip_chunk_full_compiled",
     "sigma_clip_fused_chunk_numpy",
     "sigma_clip_fused_chunk_compiled",
+    "sigma_clip_fused_chunk_skip_zero_rgb_compiled",
 }
 WAVELET_CASE_NAMES = {
     "wavelet_dec_rec_core_numpy",
@@ -207,6 +208,7 @@ CASE_NAMES = [
     "sigma_clip_chunk_full_compiled",
     "sigma_clip_fused_chunk_numpy",
     "sigma_clip_fused_chunk_compiled",
+    "sigma_clip_fused_chunk_skip_zero_rgb_compiled",
 ]
 DEFAULT_CASES = CASE_NAMES
 SUITE_ID = "cpu.kernels"
@@ -1653,6 +1655,11 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         "sigma_clip_fused_chunk_compiled": lambda: bench_sigma_clip_fused_chunk_backend(
             get_sc_chunk_stack()[0],
             backend="compiled",
+        ),
+        "sigma_clip_fused_chunk_skip_zero_rgb_compiled": lambda: sigma_clip_chunk_ops.sigma_clip_fused_chunk_compiled(
+            get_sc_chunk_stack()[0],
+            skip_zero_rgb=True,
+            channels=frames[0].shape[2] if frames[0].ndim == 3 else 1,
         ),
     }
     selected_cases = requested_cases or list(registry.keys())

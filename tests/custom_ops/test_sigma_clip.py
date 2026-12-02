@@ -325,6 +325,29 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
                 stack, skip_zero_rgb=True, channels=3
             )
 
+    def test_cpu_fused_rgb_tail_matches_explicit_validity(self) -> None:
+        fused = self._compiled_module().sigma_clip_fused_chunk
+        rng = np.random.default_rng(9876)
+        for dtype in (np.uint8, np.uint16):
+            rgb = rng.integers(0, np.iinfo(dtype).max, (3, 257, 3), dtype=dtype)
+            rgb[0, ::7] = 0
+            rgb[:, 128] = 0
+            rgb[:, -1] = [[1, 4, 9], [2, 4, 10], [3, 4, 10]]
+            stack = rgb.reshape(len(rgb), -1)
+            mask = rng.choice(np.array([0, 2, 255], np.uint8), size=stack.shape)
+            mask[:, -3:] = 255
+            for channel_mask in (None, mask):
+                with self.subTest(dtype=dtype, masked=channel_mask is not None):
+                    valid = np.repeat(np.any(rgb != 0, axis=2), 3, axis=1)
+                    if channel_mask is not None:
+                        valid &= channel_mask != 0
+                    expected = fused(stack, 0.0, 0.0, 3, valid, False, 3)
+                    actual = fused(stack, 0.0, 0.0, 3, channel_mask, True, 3)
+                    for got, ref in zip(actual, expected, strict=True):
+                        np.testing.assert_array_equal(got, ref)
+                    # Tail channels exercise singleton convergence, constant samples, and full rejection.
+                    np.testing.assert_array_equal(actual[2][-3:], [1, 3, 3])
+
     def test_sigma_clip_fused_chunk_cuda_requires_full_pixels(self) -> None:
         """CUDA wrapper validates RGB zero-skip shape before launching kernels."""
         if not build_info().get("cuda"):
