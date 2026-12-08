@@ -199,18 +199,15 @@ def wavelet_dec_rec(
 ) -> NDArray[np.float64]:
     image_arr = _as_float64_2d(image)
     level = _wavelet_level(resize_factor)
-    small = cv2.resize(image_arr, None, fx=resize_factor, fy=resize_factor)
-    if not small.flags.c_contiguous:
-        small = np.ascontiguousarray(small)
+    small = (image_arr if resize_factor == 1 else
+             cv2.resize(image_arr, None, fx=resize_factor, fy=resize_factor))
     if small.size < MIN_CUDA_WAVELET_PIXELS:
         reconstructed = wavelet_dec_rec_core_numpy(small, level)
-        return cv2.resize(reconstructed, (image_arr.shape[1], image_arr.shape[0]))
-    # Mid-size tier: the standalone ``wavelet_dec_rec_cuda_core`` logical op runs
-    # CUDA-or-NumPy and deliberately skips the OpenMP CPU kernel, whose launch
-    # overhead does not pay off at this size. This branch is that op's only
-    # consumer, so the op is reachable-but-internal here, not dead code.
-    if small.size < MIN_COMPILED_WAVELET_PIXELS:
+    elif small.size < MIN_COMPILED_WAVELET_PIXELS:
+        # The mid-size tier uses CUDA or NumPy to avoid OpenMP launch overhead.
         reconstructed = wavelet_dec_rec_core_cuda_or_numpy(small, level)
     else:
         reconstructed = wavelet_dec_rec_core(small, level)
+    if reconstructed.shape == image_arr.shape:
+        return np.ascontiguousarray(reconstructed)
     return cv2.resize(reconstructed, (image_arr.shape[1], image_arr.shape[0]))

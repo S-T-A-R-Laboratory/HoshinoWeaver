@@ -474,35 +474,36 @@ def _detect_star_points_contour(
                                sigma)
     img_blr_mean = np.mean(img_blr)
     img_blr_range = np.max(img_blr) - np.min(img_blr)
-    img_blr = (img_blr - img_blr_mean) / img_blr_range
+    img_blr -= img_blr_mean
+    img_blr /= img_blr_range
 
     resize_factor = 1
     while max(img_shape) * resize_factor > resize_length:
         resize_factor /= 2
 
-    logger.debug("Mask logical selection")
-    if mask is None:
-        mask = np.ones(img_shape, dtype=bool)
-        logger.debug("Mask calculation Complete (auto mask disabled; using full image)")
-    else:
+    if mask is not None:
         mask = mask > 0
-        logger.debug("Mask calculation Complete (using external mask only)")
-    mask_rate = np.sum(mask) * 100.0 / np.prod(mask.shape)
-    logger.debug(f"mask rate: {mask_rate:.2f}")
+        logger.debug("Using external mask: {:.2f}% of the image", 100 * mask.mean())
+
+    def threshold_mask(response: np.ndarray, percentile: float) -> np.ndarray:
+        threshold = np.percentile(response if mask is None else response[mask], percentile)
+        binary = response > threshold
+        if mask is not None:
+            binary &= mask
+        return cv2.morphologyEx(binary.astype(np.uint8) * 255, cv2.MORPH_OPEN,
+                                np.ones((3, 3), np.uint8))
 
     while True:
-        img_rec = _wavelet_dec_rec(img_blr, resize_factor=resize_factor) * mask
-        bw = ((img_rec > np.percentile(img_rec[mask], response_percentile)) * mask).astype(
-            np.uint8) * 255
-        bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        img_rec = _wavelet_dec_rec(img_blr, resize_factor=resize_factor)
+        if mask is not None:
+            img_rec *= mask
+        bw = threshold_mask(img_rec, response_percentile)
         contours = _find_star_contours(bw)
         logger.debug(f"{len(contours)} star points detected")
         resize_count = len(contours)
         if (resize_factor < 1 and resize_selection_percentile is not None
                 and resize_selection_percentile != response_percentile):
-            selection_bw = ((img_rec > np.percentile(img_rec[mask], resize_selection_percentile))
-                            * mask).astype(np.uint8) * 255
-            selection_bw = cv2.morphologyEx(selection_bw, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            selection_bw = threshold_mask(img_rec, resize_selection_percentile)
             resize_count = len(_find_star_contours(selection_bw))
         if resize_count < min_star_points and resize_factor < 1:
             logger.debug(
