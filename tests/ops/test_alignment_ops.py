@@ -1,4 +1,5 @@
 import asyncio
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -274,54 +275,70 @@ def test_bundle_adjustment_uses_reference_camera_for_every_frame(
     op.tracker.close_bar.assert_called_once_with("bundle")
 
 
-@pytest.mark.parametrize("profile", ["strict", "relaxed"])
-def test_auto_recovery_locks_one_profile_for_all_frames(monkeypatch, profile):
+@pytest.mark.parametrize(("votes", "length"), [
+    (votes, count if count < 3 else 4)
+    for count in (1, 2, 3) for votes in product((False, True), repeat=count)
+] + [pytest.param((False, True, True), None, id="unknown-length-relaxed-majority")])
+def test_auto_recovery_locks_one_profile_for_all_frames(monkeypatch, votes, length):
     from hoshicore.component.norma.detection import DetectedStars
     from hoshicore.component.norma.wavelet_recovery import WaveletRecoveryProbe, WaveletRecoveryStats
     op = BundleAdjustmentOp("bundle")
-    op.length = 4
+    op.length = length
+    frame_count = len(votes) if length is None else length
     op.display_name = "Bundle"
     op.tracker = Mock()
     op.inputs["exifs"] = SimpleNamespace(active=False)
     position = 0
     observed = {}
+    relaxed_probes = []
     def stars(x):return DetectedStars(np.array([[x, 2.]]), np.ones(1))
-    async def ready(value):return value
-    def inputs():
+    async def read_image():
         nonlocal position
+        if position == frame_count:
+            raise StreamExhausted
         image = np.full((8, 12), position, np.uint8)
         position += 1
-        return {"data": ready(image)}
+        return image
     async def run_cpu(function, *args, **kwargs):return function(*args, **kwargs)
     async def broadcast(outputs):observed.update(outputs)
     def cache(image, mask, **kwargs):
         assert kwargs["star_detection_recovery"] is False
         index = int(image[0, 0])
-        needs_recovery = index > 0 if profile == "relaxed" else index == 2
-        stats = (WaveletRecoveryStats(128, 64, 64) if needs_recovery
-                 else WaveletRecoveryStats(128, 120, 8))
+
+        def probe(*, only_if_needed):
+            needs_recovery = votes[index]
+            stats = (WaveletRecoveryStats(128, 64, 64) if needs_recovery
+                     else WaveletRecoveryStats(128, 120, 8))
+            strict = stars(100 + index)
+            relaxed = stars(200 + index) if needs_recovery or not only_if_needed else strict
+            relaxed_probes.append(relaxed is not strict)
+            return WaveletRecoveryProbe(strict, relaxed, stats)
+
         return SimpleNamespace(
             pywt_stars=stars(100+index),
             recovered_pywt_stars=stars(200+index),
-            probe_wavelet_recovery=lambda: WaveletRecoveryProbe(
-                stars(100+index), stars(200+index), stats))
+            probe_wavelet_recovery=probe)
     def build(frames, **kwargs):
         observed["positions"] = [f.stars.positions[0, 0] for f in frames]
-        for _ in range(5):kwargs["edge_completed"]()
         camera = CameraModel(Intrinsics(20, 36, 24, 12, 8), Distortion())
-        return _plan(camera, [_frame(i) for i in range(4)])
-    monkeypatch.setattr(op, "_async_convert_inputs", inputs)
+        return _plan(camera, [_frame(i) for i in range(frame_count)])
+    monkeypatch.setattr(op, "_async_convert_inputs", lambda: {"data": read_image()})
     monkeypatch.setattr(op, "_run_cpu", run_cpu)
     monkeypatch.setattr(op, "_broadcast_outputs", broadcast)
     monkeypatch.setattr(bundle_ops.StarDetectionCache, "from_image", staticmethod(cache))
     monkeypatch.setattr(bundle_ops, "build_camera_candidate", lambda *args: object())
     monkeypatch.setattr(bundle_ops, "build_bundle_plan", build)
     asyncio.run(op._async_execute({"star_detection_recovery": True}))
+    profile = "relaxed" if 2 * sum(votes) > len(votes) else "strict"
     offset = 200 if profile == "relaxed" else 100
-    assert observed["positions"] == [offset + index for index in range(4)]
+    assert observed["positions"] == [offset + index for index in range(frame_count)]
     assert observed["alignment_plan"].star_detection_profile == profile
-    expected = (.0625, .5, .5) if profile == "relaxed" else (.0625, .0625, .5)
+    expected = tuple(.5 if vote else .0625 for vote in votes)
     assert observed["alignment_plan"].star_recovery_probe_fractions == expected
+    if votes == (False, False, False):
+        assert relaxed_probes == [True, False, False]
+    if votes == (False, True):
+        assert relaxed_probes == [False, True]
 
 
 def test_bundle_reference_remap_streams_in_order_and_skips_excluded(monkeypatch):

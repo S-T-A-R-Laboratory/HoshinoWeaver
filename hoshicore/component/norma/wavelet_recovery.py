@@ -84,9 +84,8 @@ def probe_wavelet_recovery(gray,
                            only_if_needed=False) -> WaveletRecoveryProbe:
     """Prepare compact observations, preserving the strict backend.
 
-    Sequence votes need both profiles even for a frame that does not vote for
-    recovery. Single-image callers set only_if_needed to avoid preparing the
-    relaxed profile unless this image satisfies the gate.
+    Set only_if_needed when a strict vote guarantees that this frame's
+    relaxed observations cannot be selected.
     """
     if mode != "contour":
         measured = []

@@ -397,6 +397,8 @@ class BundleAdjustmentOp(BaseOp):
         detection_mask_shape = None
         observations = []
         recovery_enabled = configs.get("star_detection_recovery", True)
+        probe_limit = (RECOVERY_PROBE_FRAMES if self.length is None
+                       else min(self.length, RECOVERY_PROBE_FRAMES))
         recovery_probes = []
         recovery_profile = None if recovery_enabled else "strict"
 
@@ -438,7 +440,11 @@ class BundleAdjustmentOp(BaseOp):
                 star_detection_mode=configs.get("star_detection_mode", "auto"),
                 star_detection_recovery=False)
             if recovery_profile is None:
-                probe = await self._run_cpu(detection.probe_wavelet_recovery)
+                strict_votes = sum(not p.stats.needs_recovery for p in recovery_probes)
+                # A strict vote on this frame can rule out a relaxed majority.
+                probe = await self._run_cpu(
+                    detection.probe_wavelet_recovery,
+                    only_if_needed=2 * (strict_votes + 1) >= probe_limit)
                 recovery_probes.append(probe)
                 stars = probe.strict_stars
             elif recovery_profile == "relaxed":
