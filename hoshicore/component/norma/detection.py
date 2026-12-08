@@ -343,7 +343,7 @@ def _measure_contour_candidates(
     mask_img = np.zeros(bw.shape, np.uint8)
     intensities = np.zeros(areas.shape)
     for index, contour in enumerate(contours):
-        cv2.drawContours(mask_img, contours, index, 255, -1)
+        cv2.drawContours(mask_img, [contour], 0, 255, -1)
         x, y, width, height = cv2.boundingRect(contour)
         roi = np.s_[y:y + height + 1, x:x + width + 1]
         intensities[index] = cv2.mean(img_rec[roi], mask_img[roi])[0]
