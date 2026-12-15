@@ -128,7 +128,7 @@ WAVELET_CASE_NAMES = {
     "wavelet_dec_rec_numpy",
     "wavelet_dec_rec_auto",
 }
-CASE_NAMES = [
+DEFAULT_CASES = [
     "max_combine_int_weight",
     "mean_merge_int_weight",
     "fast_gaussian_add",
@@ -210,7 +210,7 @@ CASE_NAMES = [
     "sigma_clip_fused_chunk_compiled",
     "sigma_clip_fused_chunk_skip_zero_rgb_compiled",
 ]
-DEFAULT_CASES = CASE_NAMES
+CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", "sigma_clip_window_rgb_compiled"]
 SUITE_ID = "cpu.kernels"
 
 
@@ -1662,6 +1662,40 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             channels=frames[0].shape[2] if frames[0].ndim == 3 else 1,
         ),
     }
+    if requested_cases and "sigma_clip_window_rgb_compiled" in requested_cases:
+        if frames[0].ndim != 3 or frames[0].shape[2] != 3:
+            raise ValueError("sigma_clip_window_rgb_compiled requires RGB frames")
+        rgb_stack = get_sc_chunk_stack()[0]
+        valid = np.random.default_rng(args.seed).random(
+            (len(rgb_stack), rgb_stack.shape[1] // 3), dtype=np.float32
+        ) < args.mask_density
+        channel_masks = np.repeat(valid.astype(np.uint8), 3, axis=1)
+        registry["sigma_clip_window_rgb_compiled"] = lambda: (
+            sigma_clip_chunk_ops.sigma_clip_fused_chunk_compiled(
+                rgb_stack, mask=channel_masks, channels=3, skip_zero_rgb=False,
+            )
+        )
+
+    executed_isa = None
+    if requested_cases and "median5_rgb_u16" in requested_cases:
+        if (len(frames) != 5 or frames[0].dtype != np.uint16
+                or frames[0].ndim != 3 or frames[0].shape[2] != 3):
+            raise ValueError("median5_rgb_u16 requires five uint16 RGB frames")
+        window = np.stack(frames)
+        rng = np.random.default_rng(args.seed)
+        masks = np.empty(window.shape[:3], dtype=np.uint8)
+        for mask in masks:
+            mask[:] = rng.random(mask.shape, dtype=np.float32) < args.mask_density
+
+        def bench_median5():
+            nonlocal executed_isa
+            native = median_ops._try_median5_rgb_u16(window, masks)
+            if native is None:
+                raise RuntimeError("median5_rgb_u16 requires the compiled CPU backend")
+            executed_isa = native[1]
+
+        registry["median5_rgb_u16"] = bench_median5
+
     selected_cases = requested_cases or list(registry.keys())
     for case_name in selected_cases:
         if case_name not in registry:
@@ -1674,6 +1708,8 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             warmup=args.warmup,
             repeat=args.repeat,
         )
+    if executed_isa is not None:
+        cases["median5_rgb_u16"]["isa"] = executed_isa
     median_chunk_count = (
         (frames[0].shape[0] + args.chunk_rows - 1) // args.chunk_rows
         if args.chunk_rows > 0 else 0

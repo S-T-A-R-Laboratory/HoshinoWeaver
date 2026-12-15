@@ -202,6 +202,13 @@ synthetic starfield。
   `detection_gray_u16_numpy,detection_gray_u16_openmp`（后两项须 `--dtype uint16`）。
   两端都使用当前 OpenCV 的颜色转换，比较的是前后类型转换、归一化和取整。
   大图计时每个 backend 单独进程运行，保持线程数、输入和 warmup/repeat 相同。
+  五帧滑窗中位数的 `median5_rgb_u16` 是显式选择的 CPU case，要求五帧
+  uint16 三通道图像。`--mask-density` 指定每帧各像素独立有效的概率，
+  设为 1 测全有效块。窗口和掩码在计时前准备，耗时为一次窗口归约。
+  JSON 结果中的 `isa` 记录实际执行路径。分别设置 `HNW_CUSTOM_OPS_ISA=auto`
+  和 `generic` 可对比同一台机器上的两种实现。
+  `sigma_clip_window_rgb_compiled` 对窗口中央的 `--chunk-rows` 行执行带掩码
+  的 CPU Sigma Clip，三个通道共享空间掩码，保留有效的黑色像素。
 - `python -m bench.cpu.max_stack`
   大尺寸 `max` 专项 benchmark。比较单进程 `NumPy in-place stream`、多进程 `NumPy local-reduce`、`custom op OpenMP stream`。
 - `python -m bench.cpu.fgp_accumulate`
@@ -348,6 +355,7 @@ python -m bench.cli run pipeline.compute -- --input-dir <image-dir> --cases alig
 python -m bench.cli run pipeline.compute -- --cases alignment_camera_model,remap_camera_model --ref-projection fisheye --src-projection perspective --no-same-camera
 python -m bench.cli run pipeline.alignment -- --input-dir <image-dir> --method all
 python -m bench.cpu.kernels --frames 128 --height 1080 --width 1920 --dtype uint16 --input-mode synthetic
+python -m bench.cpu.kernels --frames 5 --height 1024 --width 1536 --channels 3 --dtype uint16 --input-mode synthetic --cases median5_rgb_u16,sigma_clip_window_rgb_compiled --mask-density 0.9
 python -m bench.cpu.kernels --frames 64 --height 2048 --width 3072 --dtype uint16 --input-mode synthetic --cases fgp_masked_mean_merge_stream_numpy,fgp_masked_mean_merge_stream_compiled,sigma_clip_fused_merge_stream_numpy,sigma_clip_fused_merge_stream_compiled,sigma_clip_fused_masked_merge_stream_numpy,sigma_clip_fused_masked_merge_stream_compiled
 python -m bench.cpu.kernels --frames 16 --height 2048 --width 3072 --dtype uint16 --input-mode synthetic --cases median_reduce_chunk_numpy,median_reduce_chunk_compiled --chunk-rows 32
 python -m bench.cpu.kernels --frames 16 --height 2048 --width 3072 --dtype uint16 --input-mode synthetic --cases median_reduce_chunk_compiled,median_reduce_chunk_cuda --chunk-rows 32

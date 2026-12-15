@@ -297,6 +297,44 @@ device probe、kernel 对拍、workspace high-water 校验与 frozen-package smo
 
 所有 GPU 后端保持 CPU fallback 语义不变。
 
+### CPU 指令集分发
+
+Python 先选择 CPU、GPU 或参考实现。各内核通过函数内的局部静态变量保存
+[`hnw::cpu::Dispatch`](common/cpu_dispatch.h)，提供同签名的通用函数和按优先级
+排列的候选。首次调用内核或查询自动 ISA 时初始化分发表，缓存第一个可用实现，
+空列表或无匹配时保留通用函数。[`avx2()`](common/cpu_dispatch.cpp) 在基线编译
+单元中探测并缓存结果，供各内核共享。
+每次调用在并行循环外用 `select(force_generic)` 取出函数和 ISA 名称。
+输入限制、分块和尾部处理由算子决定。Generic 允许编译器使用基线 ISA 自动向量化。
+
+新增算子可参考 [median5_dispatch](ops/cpu/median/median_ops.cpp)。
+用 `hnw_add_cpu_simd_source(target source)` 加入独立的 AVX2/NEON 实现文件，
+保持探测与通用代码按基线编译。绑定时导出 `<kernel>_auto_isa()` 查询函数，
+导入扩展时无需调用它。Python 的 `build_info()` 按当前策略生成 `<kernel>_isa`
+字段，也兼容旧扩展的同名字符串属性。
+
+### CPU 滑窗中位数和 Sigma Clip
+
+Norma 窗口调用 `masked_median(stack, masks)`，输入分别为 `(N,H,W[,C])`
+和 `(N,H,W)`。非零掩码表示整个像素有效，包含纯黑像素。有效帧数为偶数时，
+整数均值向零截断。无有效帧时保留原窗口填充值（整数最大值或正无穷）。
+函数不修改输入。窗口缩短、布局不匹配、缺少新内核或强制 NumPy 时，
+全有效窗口可以复用 `median_reduce_chunk`，部分有效窗口逐行归约。
+
+五帧连续 uint16 RGB 和连续 uint8 掩码可使用专用 CPU 内核。Windows/Linux
+x64 仅对 `median5_simd.cpp` 启用 AVX2，运行时检查 CPU 和操作系统支持。
+Apple Silicon 使用 NEON。Generic C++ 与 SIMD 共用五数排序网络，编译器可
+在基线指令集范围内自动向量化。每个完整 SIMD 块处理 16 个像素，余量走 Generic。
+`build_info()["median5_isa"]` 表示当前策略下完整 CPU 块的指令集，旧扩展无此字段。
+启用调试日志可查看每次调用实际执行的路径或回退原因。
+
+CPU 融合 Sigma Clip 对完整三通道输入使用分块计算。窗口用显式掩码，
+保留有效黑色像素。只有启用 `skip_zero_rgb` 才排除全零 RGB 像素。
+阈值用双精度计算，取整后用整数比较。NumPy 和原生实现均在有效样本数
+降至一个时保留该样本并停止该通道的迭代。
+
+### CPU 检测灰度
+
 CPU 检测灰度的 `detection_gray` candidate 只并行化 OpenCV 前后的类型转换、
 归一化和 uint16 最近偶数取整；颜色计算仍由 Python wrapper 调用当前 OpenCV，
 因此无需链接 C++ OpenCV 或假设特定 IPP/SIMD 实现。该路径面向 uint8/uint16
@@ -308,6 +346,7 @@ CPU 检测灰度的 `detection_gray` candidate 只并行化 OpenCV 前后的类�
 | 环境变量 | 值与用途 |
 |----------|----------|
 | `HNW_CUSTOM_OPS_FALLBACK` | `auto` 自动选择；`cpu` 禁用 GPU、保留 OpenMP；`numpy` 强制参考路径 |
+| `HNW_CUSTOM_OPS_ISA` | `auto` 按内核优先级选择，`generic` 限制已接入分发器的 CPU 内核使用通用实现，不改变 GPU 选择。其它值会记录警告并回退到 `auto` |
 | `HNW_CUSTOM_OPS_THREADS` | `auto` 或正整数，控制 native CPU 线程数 |
 | `HNW_CUSTOM_OPS_DEBUG` | `0` / `1`，关闭或开启分发调试信息 |
 
