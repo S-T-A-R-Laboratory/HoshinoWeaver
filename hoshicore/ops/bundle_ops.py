@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 from loguru import logger
 
-from .._custom_op import median_reduce_chunk, sigma_clip_fused_chunk
+from .._custom_op import masked_median, sigma_clip_fused_chunk
 from ..component.data_container import DTYPE_UPSCALE_MAP, FloatImage
 from ..component.merger import MaxMerger, MeanMerger
 from ..component.norma.bundle import (BAAlignmentPlan, BundleAdjustmentError,
@@ -231,29 +231,6 @@ def _max_bundle_window(camera: Any, spec: BundleWindowSpec,
     return result
 
 
-def _masked_median(stack: np.ndarray, masks: np.ndarray) -> np.ndarray:
-    """Exact per-pixel median with a frame-level spatial validity mask."""
-    if np.all(masks):
-        return median_reduce_chunk(stack)
-    expanded = masks if stack.ndim == 3 else masks[..., None]
-    fill = (np.iinfo(stack.dtype).max
-            if np.issubdtype(stack.dtype, np.integer) else np.inf)
-    np.copyto(stack, fill, where=~expanded.astype(bool))
-    stack.sort(axis=0)
-    counts = masks.sum(axis=0, dtype=np.intp)
-    lower_indices = (counts - 1) // 2
-    upper_indices = counts // 2
-    if stack.ndim == 4:
-        lower_indices = np.broadcast_to(lower_indices[..., None], stack.shape[1:])
-        upper_indices = np.broadcast_to(upper_indices[..., None], stack.shape[1:])
-    lower = np.take_along_axis(stack, lower_indices[None, ...], axis=0)[0]
-    upper = np.take_along_axis(stack, upper_indices[None, ...], axis=0)[0]
-    if np.issubdtype(stack.dtype, np.integer):
-        result = (lower.astype(np.float64) + upper.astype(np.float64)) / 2.0
-        return result.astype(stack.dtype)
-    return ((lower + upper) * 0.5).astype(stack.dtype)
-
-
 def _median_bundle_window(camera: Any, spec: BundleWindowSpec,
                           images: dict[int, np.ndarray],
                           output_size: tuple[int, int],
@@ -262,7 +239,7 @@ def _median_bundle_window(camera: Any, spec: BundleWindowSpec,
                           ) -> np.ndarray:
     stack, masks = _collect_bundle_window_stack(
         camera, spec, images, output_size, map_scale, participation_mask)
-    return _masked_median(stack, masks)
+    return masked_median(stack, masks)
 
 
 def _sigma_clip_bundle_window(

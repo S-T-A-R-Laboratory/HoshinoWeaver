@@ -1,5 +1,6 @@
 import os
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -43,6 +44,19 @@ class TestCustomOpDispatchHelpers(unittest.TestCase):
     def test_backend_preference_is_exposed_by_public_facade(self) -> None:
         custom_ops.set_backend_preference("cpu")
         self.assertEqual(custom_ops.get_backend_preference(), "cpu")
+
+    def test_isa_metadata_follows_each_kernel_and_live_policy(self) -> None:
+        probe = mock.Mock(return_value="avx2")
+        module = SimpleNamespace(first_auto_isa=probe, second_auto_isa="neon", other=42)
+        with mock.patch.dict(os.environ, {"HNW_CUSTOM_OPS_ISA": "generic"}):
+            self.assertEqual(custom_op_dispatch.cpu_kernel_isas(module),
+                             {"first_isa": "generic", "second_isa": "generic"})
+            probe.assert_not_called()
+            os.environ["HNW_CUSTOM_OPS_ISA"] = "auto"
+            self.assertEqual(custom_op_dispatch.cpu_kernel_isas(module),
+                             {"first_isa": "avx2", "second_isa": "neon"})
+            probe.assert_called_once_with()
+            self.assertEqual(custom_op_dispatch.cpu_kernel_isas(SimpleNamespace()), {})
 
     def test_compiled_threads_are_applied_on_every_native_call(self) -> None:
         module = mock.Mock()

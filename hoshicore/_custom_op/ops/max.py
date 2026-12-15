@@ -10,6 +10,7 @@ import numpy as np
 from hoshicore._custom_op import thread_tuning as _thread_tuning
 from hoshicore._custom_op._dispatch import \
     apply_compiled_threads as _apply_compiled_threads
+from hoshicore._custom_op._dispatch import cpu_kernel_isas
 from hoshicore._custom_op._dispatch import debug_enabled as _debug_enabled
 from hoshicore._custom_op._dispatch import debug_log
 from hoshicore._custom_op._dispatch import fallback_preference as _fallback_preference
@@ -204,6 +205,7 @@ def build_info() -> dict[str, Any]:
     }
     if hasattr(module, "build_info"):
         payload.update(module.build_info())
+    payload.update(cpu_kernel_isas(module))
     return payload
 
 

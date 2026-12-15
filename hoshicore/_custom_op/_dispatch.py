@@ -87,6 +87,34 @@ def debug_log(module_name: str, message: str) -> None:
         print(text, file=sys.stderr)
 
 
+@lru_cache(maxsize=8)
+def _parse_cpu_isa(value: str) -> str:
+    # Cache by value so a bad setting doesn't log a warning for every window.
+    if value in ("auto", "generic"):
+        return value
+    logger.warning("Invalid HNW_CUSTOM_OPS_ISA={!r}, using 'auto' (allowed: auto, generic)", value)
+    return "auto"
+
+
+def cpu_isa_preference() -> str:
+    """Limit ISA-specialized CPU kernels without changing backend selection."""
+    return _parse_cpu_isa(os.environ.get("HNW_CUSTOM_OPS_ISA", "auto").strip().lower())
+
+
+def cpu_kernel_isas(module: Any) -> dict[str, str]:
+    """Resolve lazy native ISA queries and accept strings from older extensions."""
+    policy = cpu_isa_preference()
+    result = {}
+    for key, query in vars(module).items():
+        if not key.endswith("_auto_isa"):
+            continue
+        isa = "generic"
+        if policy == "auto":
+            isa = query() if callable(query) else query
+        result[key.removesuffix("_auto_isa") + "_isa"] = isa
+    return result
+
+
 def get_backend_preference() -> str:
     """Return the process-wide custom-op backend preference.
 

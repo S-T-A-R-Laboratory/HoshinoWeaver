@@ -52,3 +52,16 @@ function(hnw_apply_common_compile_options target_name)
         target_link_options("${target_name}" PRIVATE ${hnw_extra_link_flags})
     endif()
 endfunction()
+
+# Isolate AVX2 flags to the supplied source. The target's baseline dispatcher
+# only sees the availability macro. Apple arm64 uses its native NEON slice.
+function(hnw_add_cpu_simd_source target source)
+    target_sources(${target} PRIVATE ${source})
+    target_link_libraries(${target} PRIVATE hnw_ops_common)
+    if(NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$"
+       AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^ARM")
+        target_compile_definitions(${target} PRIVATE HNW_CPU_AVX2=1)
+        set_property(SOURCE ${source} APPEND PROPERTY COMPILE_OPTIONS
+            "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX2,-mavx2>")
+    endif()
+endfunction()

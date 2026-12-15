@@ -8,7 +8,7 @@ from typing import Callable, Sequence
 import numpy as np
 
 from hoshicore._custom_op._dispatch import apply_compiled_threads as _apply_compiled_threads
-from hoshicore._custom_op._dispatch import debug_log
+from hoshicore._custom_op._dispatch import cpu_isa_preference, debug_enabled, debug_log
 from hoshicore._custom_op._dispatch import fallback_preference as _fallback_preference
 from hoshicore._custom_op._dispatch import load_compiled_module as _load_compiled_module_result
 from hoshicore._custom_op._dispatch import load_metal_module as _load_metal_module_result
@@ -44,6 +44,81 @@ def _validate_stack(stack: np.ndarray) -> np.ndarray:
     if not stack_arr.flags.c_contiguous:
         stack_arr = np.ascontiguousarray(stack_arr)
     return stack_arr
+
+
+def _try_median5_rgb_u16(stack: np.ndarray, masks: np.ndarray) -> tuple[np.ndarray, str] | None:
+    if (
+        stack.dtype != np.uint16 or stack.ndim != 4 or stack.shape[0] != 5
+        or stack.shape[3] != 3 or masks.dtype != np.uint8
+        or not stack.flags.c_contiguous or not stack.flags.aligned
+        or not masks.flags.c_contiguous
+    ):
+        if debug_enabled():
+            _debug_log("masked_median: general path for this shape, dtype or layout")
+        return None
+    selection = _resolve_backend(
+        "masked_median", _fallback_preference(), load_module=_load_compiled_module_result
+    )
+    if not selection.native:
+        if debug_enabled():
+            _debug_log(f"masked_median: {selection.reason or selection.reason_code}")
+        return None
+    _apply_compiled_threads("masked_median", stack)
+    result, isa = selection.module.masked_median5_rgb_u16(
+        stack, masks, cpu_isa_preference() == "generic"
+    )
+    if debug_enabled():
+        _debug_log(f"masked_median: cpu ISA={isa}")
+    return result, isa
+
+
+def _masked_median_numpy(stack: np.ndarray, masks: np.ndarray) -> np.ndarray:
+    # Keep the caller's frames intact. Bound sort/gather scratch to one row.
+    integer = np.issubdtype(stack.dtype, np.integer)
+    fill = np.iinfo(stack.dtype).max if integer else np.inf
+    result = np.empty(stack.shape[1:], dtype=stack.dtype)
+    for row in range(stack.shape[1]):
+        valid = masks[:, row] != 0
+        count = valid.sum(axis=0)
+        if stack.ndim == 4:
+            valid = valid[..., None]
+            count = count[:, None]
+        samples = np.where(valid, stack[:, row], fill)
+        samples.sort(axis=0)
+        # With no valid samples both indices select the original window fill.
+        low = np.take_along_axis(samples, (np.maximum(count - 1, 0) // 2)[None], axis=0)[0]
+        high = np.take_along_axis(samples, (count // 2)[None], axis=0)[0]
+        if integer:
+            # Overflow-free average, rounded towards zero like the original cast.
+            midpoint = (low & high) + ((low ^ high) >> 1)
+            if stack.dtype.kind == "i":
+                midpoint += (midpoint < 0) & (((low ^ high) & 1) != 0)
+            result[row] = midpoint
+        else:
+            result[row] = (low + high) * 0.5
+    return result
+
+
+def masked_median(stack: np.ndarray, masks: np.ndarray) -> np.ndarray:
+    """Reduce (N,H,W[,C]) frames using (N,H,W) spatial validity masks.
+
+    Nonzero masks include black samples. An empty pixel keeps the window
+    fill (integer maximum or positive infinity). Inputs are never modified.
+    """
+    stack = np.asarray(stack)
+    masks = np.asarray(masks)
+    if stack.ndim not in (3, 4) or stack.shape[0] == 0:
+        raise ValueError("masked_median: expected nonempty (N,H,W[,C]) stack")
+    if masks.shape != stack.shape[:3]:
+        raise ValueError("masked_median: masks must have shape (N,H,W)")
+    if stack.dtype.kind not in "iuf":
+        raise ValueError("masked_median: expected real numeric samples")
+    native = _try_median5_rgb_u16(stack, masks)
+    if native is not None:
+        return native[0]
+    if stack.dtype in _SUPPORTED_DTYPES and np.all(masks):
+        return median_reduce_chunk(stack)
+    return _masked_median_numpy(stack, masks)
 
 
 def median_reduce_chunk_numpy(
