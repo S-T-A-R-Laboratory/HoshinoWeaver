@@ -341,12 +341,67 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
                     valid = np.repeat(np.any(rgb != 0, axis=2), 3, axis=1)
                     if channel_mask is not None:
                         valid &= channel_mask != 0
-                    expected = fused(stack, 0.0, 0.0, 3, valid, False, 3)
+                    expected = fused(stack, 0.0, 0.0, 3, valid, False, 1)
                     actual = fused(stack, 0.0, 0.0, 3, channel_mask, True, 3)
                     for got, ref in zip(actual, expected, strict=True):
                         np.testing.assert_array_equal(got, ref)
                     # Tail channels exercise singleton convergence, constant samples, and full rejection.
                     np.testing.assert_array_equal(actual[2][-3:], [1, 3, 3])
+
+    def test_cpu_rgb_integer_cutoffs_match_explicit_validity(self) -> None:
+        fused = self._compiled_module().sigma_clip_fused_chunk
+        rng = np.random.default_rng(261)
+        for dtype in (np.uint8, np.uint16):
+            rgb = rng.integers(32, 64, (17, 131, 3), dtype=dtype)
+            rgb[0, ::2, 0] = 0  # Only one zero channel, still eligible for rejection.
+            rgb[1, ::3] = 0
+            rgb[2, ::5, 2] = np.iinfo(dtype).max
+            stack = rgb.reshape(len(rgb), -1)
+            for mask in (None, rng.integers(0, 2, stack.shape, dtype=np.uint8)):
+                valid = np.repeat(rgb.any(axis=2), 3, axis=1)
+                if mask is not None:
+                    valid &= mask != 0
+                for high, low in ((1.5, 2.0), (1e30, 0.0), (0.0, 1e30), (-2.0, -3.0)):
+                    expected = fused(stack, high, low, 5, valid, False, 1)
+                    actual = fused(stack, high, low, 5, mask, True, 3)
+                    for got, ref in zip(actual, expected, strict=True):
+                        np.testing.assert_array_equal(got, ref)
+
+    def test_numpy_preserves_singleton_when_other_pixels_keep_iterating(self) -> None:
+        # The first column clips to 200, the second to 2. Re-evaluating a
+        # singleton with a fake count of two restores all three original values.
+        stack = np.array([[100, 1, 9, 0, 20], [200, 2, 9, 0, 20], [340, 3, 9, 0, 20],
+                          [0, 0, 0, 0, 20], [0, 0, 0, 0, 100]], np.uint16)
+        mask = (stack != 0).astype(np.uint8)
+        mask[1:, 2] = 0
+        for iterations in (1, 2, 5):
+            sums, squares, counts = sigma_clip_chunk_ops.sigma_clip_fused_chunk_numpy(
+                stack, 0.5, 0.5, iterations, mask
+            )
+            np.testing.assert_array_equal(sums, [200, 2, 9, 0, 80])
+            np.testing.assert_array_equal(squares, [40000, 4, 81, 0, 1600])
+            np.testing.assert_array_equal(counts, [1, 1, 1, 0, 4])
+
+    def test_cpu_window_tiles_include_valid_black_samples(self) -> None:
+        fused = self._compiled_module().sigma_clip_fused_chunk
+        for dtype in (np.uint8, np.uint16):
+            stack = np.repeat(np.array([0, 0, 90, 100, 110], dtype)[:, None], 129 * 3, axis=1)
+            mask = np.ones_like(stack, dtype=np.uint8)
+            mask[:2, 1::3] = 0
+            mask[:, 2::3] = 0
+            for valid in (None, mask):
+                # With one channel the same data takes the independent generic loop.
+                expected = fused(stack, 3.0, 3.0, 5, valid, False, 1)
+                actual = fused(stack, 3.0, 3.0, 5, valid, False, 3)
+                for got, ref in zip(actual, expected, strict=True):
+                    np.testing.assert_array_equal(got, ref)
+                np.testing.assert_array_equal(actual[2][::3], 5)
+                np.testing.assert_array_equal(actual[0][::3], 300)
+            # channels is only a hint when skip_zero_rgb is disabled.
+            partial = np.ascontiguousarray(stack[:, :-1])
+            for got, ref in zip(fused(partial, 3., 3., 5, None, False, 3),
+                                fused(partial, 3., 3., 5, None, False, 1), strict=True):
+                np.testing.assert_array_equal(got, ref)
 
     def test_sigma_clip_fused_chunk_cuda_requires_full_pixels(self) -> None:
         """CUDA wrapper validates RGB zero-skip shape before launching kernels."""

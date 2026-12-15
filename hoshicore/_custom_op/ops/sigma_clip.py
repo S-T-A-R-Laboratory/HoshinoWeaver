@@ -118,6 +118,11 @@ def sigma_clip_iterative_chunk_numpy(
     converged = np.zeros(plane_size, dtype=np.bool_)
 
     for _ in range(max_iter):
+        # A singleton has no sample variance. Keep its last accepted statistics
+        # even when other pixels need more iterations.
+        converged |= cur_n <= 1
+        if converged.all():
+            break
         # Compute thresholds
         safe_n = np.where(cur_n > 1, cur_n, 2.0)
         mu = cur_sum / safe_n

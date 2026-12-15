@@ -289,7 +289,7 @@ inline bool update_accepted(const ClipStats& total, const ClipStats& rejected, d
     return !all_rejected;
 }
 
-template <bool HasMask, typename T, typename Visit>
+template <bool HasMask, bool SkipZeroRgb, typename T, typename Visit>
 inline void scan_rgb_tile(const T* stack, const uint8_t* mask, ssize_t n_frames, ssize_t plane_size,
                           ssize_t offset, ssize_t samples, Visit visit) {
     for (ssize_t frame = 0; frame < n_frames; ++frame) {
@@ -297,7 +297,7 @@ inline void scan_rgb_tile(const T* stack, const uint8_t* mask, ssize_t n_frames,
         const T* row = stack + start;
         const uint8_t* valid = HasMask ? mask + start : nullptr;
         for (ssize_t pixel = 0; pixel < samples; pixel += 3) {
-            if ((row[pixel] | row[pixel + 1] | row[pixel + 2]) == 0) {
+            if (SkipZeroRgb && (row[pixel] | row[pixel + 1] | row[pixel + 2]) == 0) {
                 continue;
             }
             for (ssize_t channel = 0; channel < 3; ++channel) {
@@ -310,7 +310,7 @@ inline void scan_rgb_tile(const T* stack, const uint8_t* mask, ssize_t n_frames,
     }
 }
 
-template <bool HasMask, typename T>
+template <bool HasMask, bool SkipZeroRgb, typename T>
 void sigma_clip_fused_rgb_tiles(const T* stack, const uint8_t* mask, ssize_t n_frames,
                                 ssize_t plane_size, double rej_high, double rej_low, int max_iter,
                                 double* out_sum, double* out_sq, double* out_n) {
@@ -326,11 +326,12 @@ void sigma_clip_fused_rgb_tiles(const T* stack, const uint8_t* mask, ssize_t n_f
         ClipStats total[tile_samples]{};
         ClipStats current[tile_samples];
         ClipStats rejected[tile_samples];
-        double low[tile_samples], high[tile_samples];
+        constexpr int max_sample = std::numeric_limits<T>::max();
+        int low[tile_samples], high[tile_samples];
         bool converged[tile_samples]{};
 
-        scan_rgb_tile<HasMask>(stack, mask, n_frames, plane_size, offset, samples,
-                               [&](ssize_t i, double value) { total[i].add(value); });
+        scan_rgb_tile<HasMask, SkipZeroRgb>(stack, mask, n_frames, plane_size, offset, samples,
+                                            [&](ssize_t i, double value) { total[i].add(value); });
         std::copy_n(total, samples, current);
         for (int iter = 0; iter < max_iter; ++iter) {
             bool active = false;
@@ -339,16 +340,19 @@ void sigma_clip_fused_rgb_tiles(const T* stack, const uint8_t* mask, ssize_t n_f
                 if (converged[i] || cur.count <= 1.0) {
                     converged[i] = true;
                     // The frame scan then accepts every value for an inactive channel.
-                    low[i] = 0.0;
-                    high[i] = static_cast<double>(std::numeric_limits<T>::max());
+                    low[i] = 0;
+                    high[i] = max_sample;
                 } else {
                     const double mu = cur.sum / cur.count;
                     const double var =
                         (cur.square_sum - cur.sum * cur.sum / cur.count) / (cur.count - 1.0);
                     const double std_val = std::sqrt(std::fmax(var, 0.0));
-                    high[i] = std::fmin(std::floor(mu + std_val * rej_high),
-                                        static_cast<double>(std::numeric_limits<T>::max()));
-                    low[i] = std::fmax(std::ceil(mu - std_val * rej_low), 0.0);
+                    // Thresholds are integral after rounding. Preserve the original fmin/fmax
+                    // NaN semantics and allow out-of-range cutoffs to reject every sample.
+                    const double hi = std::fmin(std::floor(mu + std_val * rej_high), max_sample);
+                    const double lo = std::fmax(std::ceil(mu - std_val * rej_low), 0.0);
+                    high[i] = static_cast<int>(std::max(-1.0, hi));
+                    low[i] = static_cast<int>(std::min(max_sample + 1.0, lo));
                     active = true;
                 }
             }
@@ -356,12 +360,20 @@ void sigma_clip_fused_rgb_tiles(const T* stack, const uint8_t* mask, ssize_t n_f
                 break;
             }
             std::fill_n(rejected, samples, ClipStats{});
-            scan_rgb_tile<HasMask>(stack, mask, n_frames, plane_size, offset, samples,
-                                   [&](ssize_t i, double value) {
-                                       if (value < low[i] || value > high[i]) {
-                                           rejected[i].add(value);
-                                       }
-                                   });
+            // Only outliers can change the rejected statistics. Check RGB validity
+            // lazily: any nonzero sample already proves its pixel is valid.
+            for (ssize_t f = 0; f < n_frames; ++f) {
+                const ssize_t base = f * plane_size + offset;
+                const auto* row = stack + base;
+                for (ssize_t i = 0; i < samples; ++i) {
+                    const int value = row[i];
+                    if ((value >= low[i] && value <= high[i]) || (HasMask && !mask[base + i]))
+                        continue;
+                    if (SkipZeroRgb && value == 0 && is_pixel_zero_rgb_chunk(row, i - i % 3, 3))
+                        continue;
+                    rejected[i].add(value);
+                }
+            }
             bool changed = false;
             for (ssize_t i = 0; i < samples; ++i) {
                 if (!converged[i]) {
@@ -453,13 +465,21 @@ template <typename T>
 void run_fused_chunk(const T* stack, ssize_t n_frames, ssize_t plane_size, double rej_high,
                      double rej_low, int max_iter, const uint8_t* mask, double* out_sum,
                      double* out_sq, double* out_n, bool skip_zero_rgb, ssize_t channels) {
-    if (skip_zero_rgb && channels == 3) {
-        if (mask) {
-            sigma_clip_fused_rgb_tiles<true>(stack, mask, n_frames, plane_size, rej_high, rej_low,
-                                             max_iter, out_sum, out_sq, out_n);
+    // Bundle windows have explicit validity masks and must include valid black
+    // samples. An incomplete flat RGB row is still legal when zero filtering is off.
+    if (channels == 3 && plane_size % 3 == 0) {
+        if (mask && skip_zero_rgb) {
+            sigma_clip_fused_rgb_tiles<true, true>(stack, mask, n_frames, plane_size, rej_high,
+                                                   rej_low, max_iter, out_sum, out_sq, out_n);
+        } else if (mask) {
+            sigma_clip_fused_rgb_tiles<true, false>(stack, mask, n_frames, plane_size, rej_high,
+                                                    rej_low, max_iter, out_sum, out_sq, out_n);
+        } else if (skip_zero_rgb) {
+            sigma_clip_fused_rgb_tiles<false, true>(stack, nullptr, n_frames, plane_size, rej_high,
+                                                    rej_low, max_iter, out_sum, out_sq, out_n);
         } else {
-            sigma_clip_fused_rgb_tiles<false>(stack, nullptr, n_frames, plane_size, rej_high,
-                                              rej_low, max_iter, out_sum, out_sq, out_n);
+            sigma_clip_fused_rgb_tiles<false, false>(stack, nullptr, n_frames, plane_size, rej_high,
+                                                     rej_low, max_iter, out_sum, out_sq, out_n);
         }
         return;
     }
