@@ -837,6 +837,28 @@ def test_bundle_window_mean_discards_partial_border_samples():
     np.testing.assert_array_equal(result[:, 1:], 15)
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32, np.float64])
+@pytest.mark.parametrize("masked", [False, True])
+def test_window_rgb_coverage_preserves_channels_and_rejects_partial_pixels(dtype, masked):
+    camera = _PartialCoverageCamera()
+    spec = build_bundle_window_schedule(
+        _plan(camera, tuple(_frame(i) for i in range(3))), 3).windows[1]
+    images = {i: np.full((8, 12, 3), (i, i + 1, i + 2), dtype) for i in range(3)}
+    mask = np.ones((8, 12), bool) if masked else None
+    if masked:
+        mask[::2, 1::2] = False
+    stack, masks = bundle_ops._collect_bundle_window_stack(
+        camera, spec, images, (12, 8), 0.5, mask)
+    for i, image in images.items():
+        expected = image.copy()
+        valid = mask.copy() if masked else np.ones(image.shape[:2], bool)
+        if i != 1:
+            expected[:, 0] //= 2
+            valid[:, 0] = False
+        np.testing.assert_array_equal(stack[i], expected, strict=True)
+        np.testing.assert_array_equal(masks[i], valid.astype(np.uint8), strict=True)
+
+
 def test_bundle_window_mean_preserves_float_values():
     camera = _WindowCamera()
     plan = _plan(camera, (_frame(0), _frame(1)))

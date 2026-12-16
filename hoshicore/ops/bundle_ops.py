@@ -77,30 +77,42 @@ class WindowFrame:
     reason: Optional[str] = None
 
 
-def _append_validity_channel(
+def _window_validity(
     image: np.ndarray,
-    source_mask: Optional[np.ndarray] = None,
-) -> tuple[np.ndarray, int | float]:
-    """Append one hard-validity channel for remap coverage and source ROI."""
+    source_mask: Optional[np.ndarray],
+) -> tuple[np.ndarray | None, int | float]:
+    """Prepare one coverage plane per window. OpenCV can synthesize opaque RGB alpha."""
     dtype = image.dtype
     if np.issubdtype(dtype, np.integer):
-        validity_scale = int(np.iinfo(dtype).max)
+        scale = int(np.iinfo(dtype).max)
     elif np.issubdtype(dtype, np.floating):
-        validity_scale = 1.0
+        scale = 1.0
     else:
         raise TypeError(f"unsupported image dtype for window mean: {dtype}")
-    if source_mask is None:
-        validity = np.full(image.shape[:2], validity_scale, dtype=dtype)
-    else:
+    if source_mask is not None:
         if source_mask.shape != image.shape[:2]:
-            raise ValueError(
-                "source mask shape must match the image spatial shape")
-        validity = source_mask.astype(dtype, copy=False) * validity_scale
+            raise ValueError("source mask shape must match the image spatial shape")
+        return source_mask.astype(dtype, copy=False) * scale, scale
+    if _can_pack_rgb(image):
+        return None, scale
+    return np.full(image.shape[:2], scale, dtype=dtype), scale
+
+
+def _can_pack_rgb(image: np.ndarray) -> bool:
+    return (image.ndim == 3 and image.shape[2] == 3 and image.size > 0
+            and image.dtype in (np.uint8, np.uint16, np.float32))
+
+
+def _append_validity_channel(image: np.ndarray, validity: np.ndarray | None) -> np.ndarray:
+    if _can_pack_rgb(image):
+        if validity is None:
+            return cv2.cvtColor(image, cv2.COLOR_RGB2RGBA)
+        return cv2.merge((image, validity))
     if image.ndim == 2:
-        return np.stack((image, validity), axis=-1), validity_scale
+        return np.stack((image, validity), axis=-1)
     if image.ndim != 3 or image.shape[2] <= 0:
         raise ValueError("window images must have shape (H, W) or (H, W, C)")
-    return np.concatenate((image, validity[..., None]), axis=-1), validity_scale
+    return np.concatenate((image, validity[..., None]), axis=-1)
 
 
 def _mean_bundle_window(
@@ -164,35 +176,42 @@ def _iter_bundle_window_samples(
     output_size: tuple[int, int],
     map_scale: float,
     participation_mask: Optional[np.ndarray] = None,
+    *,
+    output_stack: np.ndarray | None = None,
 ):
-    """Yield each center-coordinate sample and its full-coverage mask."""
-    for source in spec.sources:
+    """Yield each sample and coverage, optionally packing RGB directly into the stack."""
+    validity = validity_scale = None
+    for position, source in enumerate(spec.sources):
         image = images[source.index]
+        dst = output_stack[position] if output_stack is not None else None
         if camera is None or source.index == spec.center_index:
-            valid = (np.ones(image.shape[:2], dtype=bool)
+            sample = image
+            valid = (np.ones(image.shape[:2], dtype=np.uint8)
                      if participation_mask is None else participation_mask)
-            yield image, valid.astype(np.uint8)
-            continue
-        augmented, validity_scale = _append_validity_channel(
-            image, participation_mask)
-        remapped = camera.project_image_from_camera(
-            camera,
-            augmented,
-            output_size,
-            rotation_dst_to_src=source.rotation_center_to_source,
-            map_scale=map_scale,
-        )
-        sample = remapped[..., :-1]
-        if image.ndim == 2:
-            sample = sample[..., 0]
-        remapped_validity = remapped[..., -1]
-        if np.issubdtype(remapped_validity.dtype, np.integer):
-            valid = remapped_validity == validity_scale
         else:
-            valid = remapped_validity >= float(validity_scale) - 1e-6
-        if participation_mask is not None:
-            valid &= participation_mask
-        yield sample, valid.astype(np.uint8)
+            if validity_scale is None:
+                validity, validity_scale = _window_validity(image, participation_mask)
+            remapped = camera.project_image_from_camera(
+                camera,
+                _append_validity_channel(image, validity),
+                output_size,
+                rotation_dst_to_src=source.rotation_center_to_source,
+                map_scale=map_scale,
+            )
+            if _can_pack_rgb(image):
+                sample = cv2.cvtColor(remapped, cv2.COLOR_RGBA2RGB, dst=dst)
+            else:
+                sample = remapped[..., 0] if image.ndim == 2 else remapped[..., :-1]
+            if np.issubdtype(remapped.dtype, np.integer):
+                valid = remapped[..., -1] == validity_scale
+            else:
+                valid = remapped[..., -1] >= float(validity_scale) - 1e-6
+            del remapped
+            if participation_mask is not None:
+                valid &= participation_mask
+        if dst is not None and sample is not dst:
+            dst[:] = sample
+        yield sample, np.asarray(valid, dtype=np.uint8)
 
 
 def _collect_bundle_window_stack(
@@ -207,10 +226,9 @@ def _collect_bundle_window_stack(
     center = images[spec.center_index]
     stack = np.empty((len(spec.sources), *center.shape), dtype=center.dtype)
     masks = np.empty((len(spec.sources), *center.shape[:2]), dtype=np.uint8)
-    for position, (sample, valid) in enumerate(_iter_bundle_window_samples(
+    for position, (_, valid) in enumerate(_iter_bundle_window_samples(
             camera, spec, images, output_size, map_scale,
-            participation_mask)):
-        stack[position] = sample
+            participation_mask, output_stack=stack)):
         masks[position] = valid
     return stack, masks
 

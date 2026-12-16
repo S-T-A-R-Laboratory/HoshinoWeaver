@@ -350,6 +350,9 @@ Apple Silicon 使用 NEON。Generic C++ 与 SIMD 共用五数排序网络，编�
   例如 `[1, 8, 20, 22, 24]` 在 `rej_low=1.4`、`rej_high=3` 时下界为 1，
   全部保留，均值为 15。
 
+天空窗口仍逐帧重映射。窗口内的源掩码只缩放一次，RGB 图像通过 OpenCV 合并和拆出
+覆盖通道。无掩码时补满值通道，重映射后仍需检查边缘覆盖。地景直接使用缓存帧。
+
 ### CPU 检测灰度
 
 CPU 检测灰度的 `detection_gray` candidate 只并行化 OpenCV 前后的类型转换、
