@@ -33,6 +33,10 @@ add_library(hnw_ops_common STATIC
 add_library(hnw_ops_cpu_calibration STATIC
     ops/cpu/calibration/calibration_ops.cpp
 )
+# GCC 11 does not enable loop vectorization at -O2.
+set_property(SOURCE ops/cpu/calibration/calibration_ops.cpp APPEND PROPERTY
+    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-ftree-vectorize>"
+)
 
 add_library(hnw_ops_cpu_detection STATIC
     ops/cpu/detection/gray_ops.cpp

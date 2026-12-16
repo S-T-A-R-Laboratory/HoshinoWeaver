@@ -1,6 +1,7 @@
 from unittest import mock
 
 import numpy as np
+import pytest
 
 from hoshicore._custom_op import calibration_divide
 from hoshicore._custom_op import calibration_subtract
@@ -49,6 +50,20 @@ def test_calibration_subtract_direct_compiled_matches_numpy_uint16() -> None:
 
     assert got_dtype == expected_dtype == np.dtype("uint16")
     np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32])
+def test_calibration_subtract_saturates_unsigned_lanes_and_tail(dtype) -> None:
+    module, error = calibration_ops._load_compiled_module_result()
+    if module is None:
+        pytest.skip(error or "compiled custom ops unavailable")
+    limit = np.iinfo(dtype).max
+    values = np.array([0, 1, limit // 2, limit // 2 + 1, limit - 1, limit], dtype)
+    frame = np.tile(np.repeat(values, values.size), 128)[:-1]
+    reference = np.tile(values, values.size * 128)[:-1]
+    expected = np.maximum(frame.astype(np.int64) - reference.astype(np.int64), 0)
+    actual = module.calibration_subtract(frame, reference)
+    np.testing.assert_array_equal(actual, expected.astype(dtype), strict=True)
 
 
 def test_calibration_subtract_aligns_mixed_uint_dtypes() -> None:

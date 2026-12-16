@@ -49,11 +49,10 @@ void calibration_subtract_kernel(py::buffer_info& out_info, const py::buffer_inf
         if constexpr (std::is_floating_point_v<T>) {
             out_ptr[idx] = std::max(frame_ptr[idx] - ref_ptr[idx], static_cast<T>(0));
         } else {
-            const int64_t diff =
-                static_cast<int64_t>(frame_ptr[idx]) - static_cast<int64_t>(ref_ptr[idx]);
-            const int64_t clipped =
-                std::clamp<int64_t>(diff, 0, static_cast<int64_t>(std::numeric_limits<T>::max()));
-            out_ptr[idx] = static_cast<T>(clipped);
+            // Unsigned saturation needs only a lower bound. Keep the native lane width.
+            const T value = frame_ptr[idx];
+            const T dark = ref_ptr[idx];
+            out_ptr[idx] = value > dark ? static_cast<T>(value - dark) : 0;
         }
     }
 }

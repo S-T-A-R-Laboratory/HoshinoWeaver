@@ -313,7 +313,11 @@ Python 先选择 CPU、GPU 或参考实现。各内核通过函数内的局部�
 导入扩展时无需调用它。Python 的 `build_info()` 按当前策略生成 `<kernel>_isa`
 字段，也兼容旧扩展的同名字符串属性。
 
-### CPU 滑窗中位数和 Sigma Clip
+### 校准减法、滑窗中位数和 Sigma Clip 的数值约定
+
+校准减法先由 Python 对齐输入位深。同形状的 uint8、uint16、uint32 在 CPU
+上逐元素计算 `max(frame - reference, 0)`，保持对齐后的类型。只在被减数
+更大时做无符号减法，避免下溢。编译器可以用基线 SIMD 指令实现饱和减法。
 
 Norma 窗口调用 `masked_median(stack, masks)`，输入分别为 `(N,H,W[,C])`
 和 `(N,H,W)`。非零掩码表示整个像素有效，包含纯黑像素。有效帧数为偶数时，
