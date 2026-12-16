@@ -932,6 +932,47 @@ def test_bundle_window_sigma_clip_rejects_outlier():
     np.testing.assert_array_equal(result, 10)
 
 
+def test_sky_sigma_clip_projects_mask_before_rejecting_outliers():
+    # A half-turn about (8, 4) maps (x, y) to (16-x, 8-y). Column 0 has
+    # no coverage in frame 0 and the mask hole moves from (2, 3) to (14, 5).
+    camera = CameraModel(Intrinsics(16., 16., 9., 16, 9, cx_px=8., cy_px=4.))
+    frames = (_frame(0, rotation=np.diag([-1., -1., 1.])), _frame(1), _frame(2))
+    spec = build_bundle_window_schedule(_plan(camera, frames, reference=1), 3).windows[1]
+    mask = np.ones((9, 16), bool)
+    mask[3, 2] = False
+    rgb = np.arange(9 * 16 * 3, dtype=np.uint16).reshape(9, 16, 3)
+    rotated = np.zeros_like(rgb)
+    rotated[:, 1:] = rgb[::-1, :0:-1] + 10
+    images = {0: rotated, 1: rgb + 20, 2: rgb + 200}
+
+    result = BundleWindowSigmaClipStackOp._reduce_window(
+        camera, spec, images, (16, 9), 1., {"rej_high": 1., "rej_low": 3.}, mask)
+
+    # [10, 20, 200] clips to [10, 20]. With only [20, 200] both survive.
+    expected = rgb + 15
+    expected[:, 0] = rgb[:, 0] + 110
+    expected[5, 14] = rgb[5, 14] + 110
+    expected[~mask] = 0
+    np.testing.assert_array_equal(result, expected, strict=True)
+
+
+def test_ground_sigma_clip_shares_mask_and_keeps_black(monkeypatch):
+    spec = bundle_ops.build_identity_window_spec(5, 2, 5)
+    images = {i: np.full((2, 129, 3), x, np.uint16)
+              for i, x in enumerate((0, 0, 90, 100, 110))}
+    mask = np.ones((2, 129), bool)
+    mask[:, ::2] = False
+    reduce_frames = Mock(wraps=bundle_ops.sigma_clip_window)
+    monkeypatch.setattr(bundle_ops, "sigma_clip_window", reduce_frames)
+    result = BundleWindowSigmaClipStackOp._reduce_window(
+        None, spec, images, (129, 2), 0.5, {}, mask)
+    frames, valid = reduce_frames.call_args.args[:2]
+    assert all(f is images[i] for i, f in enumerate(frames))
+    assert valid is mask
+    np.testing.assert_array_equal(result[mask], 60)
+    np.testing.assert_array_equal(result[~mask], 0)
+
+
 def test_bundle_window_reducer_resource_estimates_include_window_stack():
     mean = BundleWindowMeanStackOp.estimate_resources(
         {"window_size": 5}, 1024, 100, dtype_bytes=2)[0]

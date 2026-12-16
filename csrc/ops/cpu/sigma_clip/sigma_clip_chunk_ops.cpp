@@ -3,14 +3,17 @@
 #include "common/cpu_compat.h"
 
 #include <pybind11/numpy.h>
+#include <pybind11/stl.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 // Match NumPy's two rounding steps even on MSVC versions that contract by default.
@@ -294,31 +297,13 @@ inline bool update_accepted(const ClipStats& total, const ClipStats& rejected, d
     return !all_rejected;
 }
 
-template <bool HasMask, bool SkipZeroRgb, typename T, typename Visit>
-inline void scan_rgb_tile(const T* stack, const uint8_t* mask, ssize_t n_frames, ssize_t plane_size,
-                          ssize_t offset, ssize_t samples, Visit visit) {
-    for (ssize_t frame = 0; frame < n_frames; ++frame) {
-        const auto start = frame * plane_size + offset;
-        const T* row = stack + start;
-        const uint8_t* valid = HasMask ? mask + start : nullptr;
-        for (ssize_t pixel = 0; pixel < samples; pixel += 3) {
-            if (SkipZeroRgb && (row[pixel] | row[pixel + 1] | row[pixel + 2]) == 0) {
-                continue;
-            }
-            for (ssize_t channel = 0; channel < 3; ++channel) {
-                const auto i = pixel + channel;
-                if (!HasMask || valid[i]) {
-                    visit(i, static_cast<double>(row[i]));
-                }
-            }
-        }
-    }
-}
+enum class ClipMask { None, Sample, Pixel };
 
-template <bool HasMask, bool SkipZeroRgb, typename T>
-void sigma_clip_fused_rgb_tiles(const T* stack, const uint8_t* mask, ssize_t n_frames,
-                                ssize_t plane_size, double rej_high, double rej_low, int max_iter,
-                                double* out_sum, double* out_sq, double* out_n) {
+// Both contiguous chunks and independent window frames use the same rejection loop.
+// read(frame, offset) returns the RGB samples and matching mask at a tile boundary.
+template <typename T, ClipMask Mask, bool SkipZeroRgb, typename Read, typename Write>
+void sigma_clip_fused_rgb_tiles(ssize_t n_frames, ssize_t plane_size, double rej_high,
+                                double rej_low, int max_iter, Read read, Write write) {
     // A worker keeps all clipping passes for 128 complete RGB pixels in local storage.
     constexpr ssize_t tile_samples = 128 * 3;
     const ssize_t tile_count = (plane_size - 1) / tile_samples + 1;
@@ -335,8 +320,20 @@ void sigma_clip_fused_rgb_tiles(const T* stack, const uint8_t* mask, ssize_t n_f
         int low[tile_samples], high[tile_samples];
         bool converged[tile_samples]{};
 
-        scan_rgb_tile<HasMask, SkipZeroRgb>(stack, mask, n_frames, plane_size, offset, samples,
-                                            [&](ssize_t i, double value) { total[i].add(value); });
+        for (ssize_t f = 0; f < n_frames; ++f) {
+            const auto [row, valid] = read(f, offset);
+            for (ssize_t pixel = 0; pixel < samples; pixel += 3) {
+                if (SkipZeroRgb && (row[pixel] | row[pixel + 1] | row[pixel + 2]) == 0)
+                    continue;
+                if (Mask == ClipMask::Pixel && !valid[pixel / 3])
+                    continue;
+                for (ssize_t channel = 0; channel < 3; ++channel) {
+                    const auto i = pixel + channel;
+                    if (Mask != ClipMask::Sample || valid[i])
+                        total[i].add(row[i]);
+                }
+            }
+        }
         std::copy_n(total, samples, current);
         for (int iter = 0; iter < max_iter; ++iter) {
             bool active = false;
@@ -368,11 +365,12 @@ void sigma_clip_fused_rgb_tiles(const T* stack, const uint8_t* mask, ssize_t n_f
             // Only outliers can change the rejected statistics. Check RGB validity
             // lazily: any nonzero sample already proves its pixel is valid.
             for (ssize_t f = 0; f < n_frames; ++f) {
-                const ssize_t base = f * plane_size + offset;
-                const auto* row = stack + base;
+                const auto [row, valid] = read(f, offset);
                 for (ssize_t i = 0; i < samples; ++i) {
                     const int value = row[i];
-                    if ((value >= low[i] && value <= high[i]) || (HasMask && !mask[base + i]))
+                    if (value >= low[i] && value <= high[i])
+                        continue;
+                    if (Mask != ClipMask::None && !valid[Mask == ClipMask::Pixel ? i / 3 : i])
                         continue;
                     if (SkipZeroRgb && value == 0 && is_pixel_zero_rgb_chunk(row, i - i % 3, 3))
                         continue;
@@ -394,9 +392,7 @@ void sigma_clip_fused_rgb_tiles(const T* stack, const uint8_t* mask, ssize_t n_f
             }
         }
         for (ssize_t i = 0; i < samples; ++i) {
-            out_sum[offset + i] = current[i].sum;
-            out_sq[offset + i] = current[i].square_sum;
-            out_n[offset + i] = current[i].count;
+            write(offset + i, current[i]);
         }
     }
 }
@@ -473,23 +469,84 @@ void run_fused_chunk(const T* stack, ssize_t n_frames, ssize_t plane_size, doubl
     // Bundle windows have explicit validity masks and must include valid black
     // samples. An incomplete flat RGB row is still legal when zero filtering is off.
     if (channels == 3 && plane_size % 3 == 0) {
+        const auto read = [=](ssize_t f, ssize_t offset) {
+            const auto start = f * plane_size + offset;
+            return std::pair{stack + start, mask ? mask + start : nullptr};
+        };
+        const auto write = [=](ssize_t i, const ClipStats& stats) {
+            out_sum[i] = stats.sum;
+            out_sq[i] = stats.square_sum;
+            out_n[i] = stats.count;
+        };
         if (mask && skip_zero_rgb) {
-            sigma_clip_fused_rgb_tiles<true, true>(stack, mask, n_frames, plane_size, rej_high,
-                                                   rej_low, max_iter, out_sum, out_sq, out_n);
+            sigma_clip_fused_rgb_tiles<T, ClipMask::Sample, true>(n_frames, plane_size, rej_high,
+                                                                  rej_low, max_iter, read, write);
         } else if (mask) {
-            sigma_clip_fused_rgb_tiles<true, false>(stack, mask, n_frames, plane_size, rej_high,
-                                                    rej_low, max_iter, out_sum, out_sq, out_n);
+            sigma_clip_fused_rgb_tiles<T, ClipMask::Sample, false>(n_frames, plane_size, rej_high,
+                                                                   rej_low, max_iter, read, write);
         } else if (skip_zero_rgb) {
-            sigma_clip_fused_rgb_tiles<false, true>(stack, nullptr, n_frames, plane_size, rej_high,
-                                                    rej_low, max_iter, out_sum, out_sq, out_n);
+            sigma_clip_fused_rgb_tiles<T, ClipMask::None, true>(n_frames, plane_size, rej_high,
+                                                                rej_low, max_iter, read, write);
         } else {
-            sigma_clip_fused_rgb_tiles<false, false>(stack, nullptr, n_frames, plane_size, rej_high,
-                                                     rej_low, max_iter, out_sum, out_sq, out_n);
+            sigma_clip_fused_rgb_tiles<T, ClipMask::None, false>(n_frames, plane_size, rej_high,
+                                                                 rej_low, max_iter, read, write);
         }
         return;
     }
     sigma_clip_fused_chunk_kernel(stack, n_frames, plane_size, rej_high, rej_low, max_iter, mask,
                                   out_sum, out_sq, out_n, skip_zero_rgb, channels);
+}
+
+template <typename T>
+py::array_t<T>
+sigma_clip_rgb_window(const std::vector<py::array_t<T, py::array::c_style>>& frames,
+                      const std::optional<py::array_t<uint8_t, py::array::c_style>>& masks,
+                      double rej_high, double rej_low, int max_iter) {
+    if (frames.empty() || frames.size() > std::numeric_limits<int>::max())
+        throw std::invalid_argument("sigma_clip_rgb_window: invalid frame count");
+    const auto& first = frames.front();
+    if (first.ndim() != 3 || first.shape(2) != 3 || first.size() <= 0 ||
+        first.size() > std::numeric_limits<int>::max())
+        throw std::invalid_argument("sigma_clip_rgb_window: expected nonempty (H,W,3) frames");
+    const ssize_t height = first.shape(0), width = first.shape(1), plane_size = first.size();
+    const auto n_frames = static_cast<ssize_t>(frames.size());
+    std::vector<const T*> data;
+    data.reserve(frames.size());
+    for (const auto& frame : frames) {
+        if (frame.ndim() != 3 || frame.shape(0) != height || frame.shape(1) != width ||
+            frame.shape(2) != 3 || reinterpret_cast<uintptr_t>(frame.data()) % alignof(T) != 0)
+            throw std::invalid_argument("sigma_clip_rgb_window: expected matching aligned frames");
+        data.push_back(frame.data());
+    }
+    const uint8_t* mask = nullptr;
+    ssize_t stride = 0;
+    if (masks) {
+        if (masks->ndim() == 3 && masks->shape(0) == n_frames && masks->shape(1) == height &&
+            masks->shape(2) == width)
+            stride = height * width;
+        else if (masks->ndim() != 2 || masks->shape(0) != height || masks->shape(1) != width)
+            throw std::invalid_argument("sigma_clip_rgb_window: expected (H,W) or (N,H,W) masks");
+        mask = masks->data();
+    }
+    py::array_t<T> result({height, width, ssize_t{3}});
+    auto* out = result.mutable_data();
+    const auto read = [&](ssize_t f, ssize_t offset) {
+        return std::pair{data[f] + offset, mask ? mask + f * stride + offset / 3 : nullptr};
+    };
+    const auto write = [out](ssize_t i, const ClipStats& stats) {
+        // Match FastGaussianParam.rounded_mean, including empty pixels and ties to even.
+        out[i] = stats.count ? static_cast<T>(std::nearbyint(stats.sum / stats.count)) : T{0};
+    };
+    {
+        py::gil_scoped_release release;
+        if (mask)
+            sigma_clip_fused_rgb_tiles<T, ClipMask::Pixel, false>(n_frames, plane_size, rej_high,
+                                                                  rej_low, max_iter, read, write);
+        else
+            sigma_clip_fused_rgb_tiles<T, ClipMask::None, false>(n_frames, plane_size, rej_high,
+                                                                 rej_low, max_iter, read, write);
+    }
+    return result;
 }
 
 py::tuple sigma_clip_fused_chunk_dispatch(const py::array& stack, double rej_high, double rej_low,
@@ -573,6 +630,12 @@ py::tuple sigma_clip_fused_chunk_dispatch(const py::array& stack, double rej_hig
 } // namespace
 
 void bind_sigma_clip_chunk_ops(py::module_& m) {
+    m.def("sigma_clip_rgb_window", &sigma_clip_rgb_window<uint8_t>, py::arg("frames").noconvert(),
+          py::arg("masks").noconvert(), py::arg("rej_high"), py::arg("rej_low"),
+          py::arg("max_iter"));
+    m.def("sigma_clip_rgb_window", &sigma_clip_rgb_window<uint16_t>, py::arg("frames").noconvert(),
+          py::arg("masks").noconvert(), py::arg("rej_high"), py::arg("rej_low"),
+          py::arg("max_iter"));
     m.def("sigma_clip_iterative_chunk", &sigma_clip_iterative_chunk_dispatch, py::arg("stack"),
           py::arg("total_sum"), py::arg("total_sq"), py::arg("total_n"), py::arg("rej_high"),
           py::arg("rej_low"), py::arg("max_iter"), py::arg("mask") = py::none(),

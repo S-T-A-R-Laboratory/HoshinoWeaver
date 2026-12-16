@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 from loguru import logger
 
-from .._custom_op import masked_median, masked_median_frames, sigma_clip_fused_chunk
+from .._custom_op import masked_median, masked_median_frames, sigma_clip_window
 from ..component.data_container import DTYPE_UPSCALE_MAP, FloatImage
 from ..component.merger import MaxMerger, MeanMerger
 from ..component.norma.bundle import (BAAlignmentPlan, BundleAdjustmentError,
@@ -274,26 +274,13 @@ def _sigma_clip_bundle_window(
     max_iter: int,
     participation_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    stack, masks = _collect_bundle_window_stack(
-        camera, spec, images, output_size, map_scale, participation_mask)
-    if stack.dtype not in (np.dtype("uint8"), np.dtype("uint16")):
-        raise ValueError("BundleWindowSigmaClipStackOp supports uint8/uint16")
-    channels = stack.shape[-1] if stack.ndim == 4 else 1
-    flat_stack = np.ascontiguousarray(stack.reshape(len(stack), -1))
-    expanded_masks = (masks if channels == 1 else np.broadcast_to(
-        masks[..., None], stack.shape))
-    flat_masks = np.ascontiguousarray(expanded_masks.reshape(len(stack), -1),
-                                      dtype=np.uint8)
-    mean = sigma_clip_fused_chunk(
-        flat_stack,
-        rej_high=rej_high,
-        rej_low=rej_low,
-        max_iter=max_iter,
-        mask=flat_masks,
-        channels=channels,
-        mean_only=True,
-    )
-    return mean.reshape(stack.shape[1:]).astype(stack.dtype)
+    if camera is None:
+        frames = tuple(images[source.index] for source in spec.sources)
+        masks = participation_mask
+    else:
+        frames, masks = _collect_bundle_window_stack(
+            camera, spec, images, output_size, map_scale, participation_mask)
+    return sigma_clip_window(frames, masks, rej_high, rej_low, max_iter)
 
 
 @register_op()
@@ -1102,7 +1089,7 @@ class BundleWindowMedianStackOp(_BundleWindowStackOp):
 
 @register_op()
 class BundleWindowSigmaClipStackOp(_BundleWindowStackOp):
-    """Remap and materialize one window for iterative sigma clipping."""
+    """Compute a clipped window mean, remapping only when a camera is supplied."""
 
     CONFIGS = {
         **_BundleWindowStackOp.CONFIGS,

@@ -212,6 +212,15 @@ synthetic starfield。
   输入要求同上，`--mask-density` 控制共享掩码中的有效像素比例。
   `sigma_clip_window_rgb_compiled` 对窗口中央的 `--chunk-rows` 行执行带掩码
   的 CPU Sigma Clip，三个通道共享空间掩码，保留有效的黑色像素。
+  设置 `HNW_CUSTOM_OPS_FALLBACK=cpu` 后，用
+  `--cases sigma_clip_ground_stacked,sigma_clip_ground` 对比完整地景窗口。
+  前者包括拼帧、扩展通道掩码和计算均值，后者将帧序列与共享掩码传给窗口接口。
+  建议从 `--frames 5 --height 1024 --width 1536 --channels 3 --dtype uint16` 开始。
+  终端和 JSON 的 `custom_backends` 显示实际完成计算的路径，JSON 的
+  `results.<case>.backend_samples` 按计时顺序记录每轮路径，不含预热。
+  `cpu_rgb_window` 表示 CPU 直接读帧，`cpu` 表示常规 CPU 分块，另有 `cuda` 和
+  `numpy`。自动选择可能优先使用 CUDA。整窗收益包括减少掩码复制、整幅双精度
+  统计数组及均值计算的内存开销，不代表裁剪循环本身的加速比。
 - `python -m bench.cpu.max_stack`
   大尺寸 `max` 专项 benchmark。比较单进程 `NumPy in-place stream`、多进程 `NumPy local-reduce`、`custom op OpenMP stream`。
 - `python -m bench.cpu.fgp_accumulate`

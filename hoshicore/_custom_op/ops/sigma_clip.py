@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Callable
+from typing import Callable, Sequence
 
 import numpy as np
 
 from hoshicore._custom_op._dispatch import apply_compiled_threads as _apply_compiled_threads
-from hoshicore._custom_op._dispatch import debug_log
+from hoshicore._custom_op._dispatch import debug_enabled, debug_log
 from hoshicore._custom_op._dispatch import fallback_preference as _fallback_preference
 from hoshicore._custom_op._dispatch import load_compiled_module as _load_compiled_module_result
 from hoshicore._custom_op.backend_registry import BackendSelection
@@ -462,15 +462,92 @@ def sigma_clip_fused_chunk(
     Returns:
         Rounded float64 mean if mean_only, otherwise (accepted_sum, accepted_sq, accepted_n).
     """
-    selection = _select_sigma_clip_fused_chunk_backend(_fallback_preference())
-    output = run_with_accelerator_fallback(
+    result, _ = _run_fused_chunk(stack, rej_high, rej_low, max_iter, mask,
+                                 skip_zero_rgb, channels, mean_only)
+    return result
+
+
+def _run_fused_chunk(
+    stack: np.ndarray, rej_high: float, rej_low: float,
+    max_iter: int, mask: np.ndarray | None, skip_zero_rgb: bool, channels: int, mean_only: bool,
+    *, selection: BackendSelection | None = None,
+) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray] | np.ndarray, str]:
+    if selection is None:
+        selection = _select_sigma_clip_fused_chunk_backend(_fallback_preference())
+
+    def bind(selected: BackendSelection):
+        # A retry binds a different kernel. Return the label with the successful result.
+        name, kernel = _sigma_clip_fused_chunk_backend(selected, mean_only=mean_only)
+
+        def run():
+            return kernel(stack, rej_high, rej_low, max_iter, mask, skip_zero_rgb, channels), name
+
+        return name, run
+
+    output, backend = run_with_accelerator_fallback(
         "sigma_clip_fused_chunk",
         selection,
-        partial(_sigma_clip_fused_chunk_backend, mean_only=mean_only),
-        lambda entry: entry(
-            stack, rej_high, rej_low, max_iter, mask,
-            skip_zero_rgb, channels),
+        bind,
+        lambda run: run(),
         load_module=_load_compiled_module_result,
         log=_debug_log,
     )
-    return _fused_output(output, mean_only)
+    return _fused_output(output, mean_only), backend
+
+
+def sigma_clip_window(
+    frames: Sequence[np.ndarray] | np.ndarray,
+    masks: np.ndarray | None = None,
+    rej_high: float = 3.0,
+    rej_low: float = 3.0,
+    max_iter: int = 5,
+) -> np.ndarray:
+    """Return the rounded window mean with shared or per-frame spatial masks.
+
+    A black pixel is valid unless masked. The CPU can read independent RGB
+    frames directly. Other backends keep the existing chunk and retry policy.
+    """
+    result, backend = _run_window(frames, masks, rej_high, rej_low, max_iter)
+    if debug_enabled():
+        _debug_log(f"sigma_clip_window: backend={backend}")
+    return result
+
+
+def _run_window(
+    frames: Sequence[np.ndarray] | np.ndarray, masks: np.ndarray | None,
+    rej_high: float, rej_low: float, max_iter: int,
+) -> tuple[np.ndarray, str]:
+    n = len(frames)
+    if not n or frames[0].ndim not in (2, 3) or not frames[0].size:
+        raise ValueError("sigma_clip_window: expected nonempty 2D or 3D frames")
+    shape, dtype = frames[0].shape, frames[0].dtype
+    if dtype not in _SUPPORTED_DTYPES or any(f.shape != shape or f.dtype != dtype for f in frames):
+        raise ValueError("sigma_clip_window: expected matching uint8 or uint16 frames")
+    if masks is not None:
+        if masks.shape not in (shape[:2], (n, *shape[:2])):
+            raise ValueError("sigma_clip_window: expected (H,W) or (N,H,W) masks")
+        if masks.dtype not in (np.bool_, np.uint8):
+            masks = masks != 0
+        masks = np.ascontiguousarray(masks).view(np.uint8)
+
+    channels = shape[2] if len(shape) == 3 else 1
+    selection = _select_sigma_clip_fused_chunk_backend(_fallback_preference())
+    if selection.backend == "openmp_cpu" and channels == 3:
+        kernel = getattr(selection.module, "sigma_clip_rgb_window", None)
+        if kernel is not None and all(f.flags.c_contiguous and f.flags.aligned for f in frames):
+            _apply_compiled_threads("sigma_clip_fused_chunk", frames[0])
+            return kernel(tuple(frames), masks, rej_high, rej_low, max_iter), "cpu_rgb_window"
+
+    stack = np.asarray(frames).reshape(n, -1)
+    # A shared mask only affects the final image. No per-frame expansion is needed.
+    flat_masks = None
+    if masks is not None and masks.ndim == 3:
+        flat_masks = masks.reshape(n, -1)
+        if channels > 1:
+            flat_masks = np.repeat(flat_masks, channels, axis=1)
+    mean, backend = _run_fused_chunk(stack, rej_high, rej_low, max_iter, flat_masks,
+                                     False, channels, True, selection=selection)
+    result = mean.reshape(shape).astype(dtype)
+    if masks is not None and masks.ndim == 2:
+        result[masks == 0] = 0
+    return result, backend

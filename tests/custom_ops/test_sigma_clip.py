@@ -433,6 +433,105 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
                                 fused(partial, 3., 3., 5, None, False, 1), strict=True):
                 np.testing.assert_array_equal(got, ref)
 
+    def test_rgb_window_matches_numpy_with_spatial_masks(self) -> None:
+        kernel = self._compiled_module().sigma_clip_rgb_window
+        rng = np.random.default_rng(739)
+        for dtype in (np.uint8, np.uint16):
+            stack = rng.integers(0, 255, (5, 2, 129, 3), dtype=dtype)
+            stack[0, :, ::2] = 0
+            stack[:, 0, 0] = np.array([1, 8, 20, 22, 24])[:, None]
+            stack[:, 0, 1] = np.iinfo(dtype).max
+            stack[:, 0, 2] = [[0, 1, 2], [1, 2, 3], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+            masks = rng.choice(np.array([0, 1, 255], np.uint8), size=stack.shape[:3])
+            masks[:, 0, :4] = 255
+            masks[2:, 0, 2] = 0
+            masks[:, 0, 3] = 0
+            frames = tuple(frame.copy() for frame in stack)
+            for mask in (None, masks[0], masks):
+                valid = np.broadcast_to(1 if mask is None else mask, stack.shape[:3])
+                expanded = np.repeat(valid.reshape(5, -1), 3, axis=1).astype(np.uint8)
+                sums, _, counts = sigma_clip_chunk_ops.sigma_clip_fused_chunk_numpy(
+                    stack.reshape(5, -1), 3., 1.4, 5, expanded, False, 3)
+                expected = np.rint(sums / np.maximum(counts, 1)).reshape(stack.shape[1:])
+                result = kernel(frames, mask, 3., 1.4, 5)
+                np.testing.assert_array_equal(result, expected.astype(dtype), strict=True)
+            np.testing.assert_array_equal(result[0, 2], [0, 2, 2])
+            np.testing.assert_array_equal(result[0, 3], 0)
+            np.testing.assert_array_equal(frames, stack)
+
+    def test_rgb_window_validates_frames_and_masks(self) -> None:
+        kernel = self._compiled_module().sigma_clip_rgb_window
+        frame = np.zeros((2, 4, 3), np.uint16)
+        with self.assertRaisesRegex(ValueError, "frames"):
+            kernel((frame, frame[:1]), None, 3., 3., 5)
+        with self.assertRaisesRegex(ValueError, "masks"):
+            kernel((frame,), np.ones((2, 2, 4), np.uint8), 3., 3., 5)
+        with self.assertRaises(TypeError):
+            kernel((frame[:, ::-1],), None, 3., 3., 5)
+
+    def test_window_backend_and_fallback(self) -> None:
+        ops = sigma_clip_chunk_ops
+        frames = tuple(np.full((2, 7, 3), x, np.uint16) for x in (0, 10, 20))
+        mask = np.ones((2, 7), bool)
+        mask[0, 0] = False
+        expected = frames[1].copy()
+        expected[0, 0] = 0
+        with mock.patch.object(ops, "_fallback_preference", return_value="numpy"):
+            np.testing.assert_array_equal(ops.sigma_clip_window(frames, mask), expected)
+            np.testing.assert_array_equal(ops.sigma_clip_window(
+                np.stack(frames), np.stack([mask] * 3)), expected)
+        module = self._compiled_module()
+        with mock.patch.object(ops, "_fallback_preference", return_value="cpu"):
+            with mock.patch.object(ops, "_run_fused_chunk", side_effect=AssertionError):
+                np.testing.assert_array_equal(ops.sigma_clip_window(frames, mask), expected)
+            with mock.patch.object(module, "sigma_clip_rgb_window",
+                                   side_effect=RuntimeError("clip failed")):
+                with self.assertRaisesRegex(RuntimeError, "clip failed"):
+                    ops.sigma_clip_window(frames, mask)
+            with mock.patch.object(module, "sigma_clip_rgb_window", None):
+                np.testing.assert_array_equal(ops.sigma_clip_window(frames, mask), expected)
+
+    def test_window_cuda_selection_preserves_spatial_masks(self) -> None:
+        ops = sigma_clip_chunk_ops
+        module = self._compiled_module()
+        if not build_info().get("cuda") or not module.cuda_memory_info().get("available"):
+            self.skipTest("CUDA runtime unavailable")
+        stack = np.broadcast_to(np.array([0, 10, 20], np.uint16)[:, None, None, None],
+                                (3, 2, 7, 3)).copy()
+        masks = np.ones(stack.shape[:3], np.uint8)
+        masks[0, 0] = 0
+        with mock.patch.object(ops, "_fallback_preference", return_value="auto"), \
+                mock.patch.object(ops, "sigma_clip_fused_chunk_compiled_cuda",
+                                  wraps=ops.sigma_clip_fused_chunk_compiled_cuda) as cuda:
+            shared = ops.sigma_clip_window(tuple(stack), masks[0])
+            per_frame = ops.sigma_clip_window(stack, masks)
+        self.assertEqual(cuda.call_count, 2)
+        np.testing.assert_array_equal(shared[0], 0)
+        np.testing.assert_array_equal(per_frame[0], 15)
+        np.testing.assert_array_equal(shared[1], 10)
+        np.testing.assert_array_equal(per_frame[1], 10)
+
+    def test_window_logs_the_backend_that_completed_after_retry(self) -> None:
+        ops = sigma_clip_chunk_ops
+        cuda = backend_registry.BackendSelection(
+            backend_registry.BackendCandidate(
+                "sigma_clip_fused_chunk", "cuda_host_io", "sigma_clip_fused_chunk_cuda"),
+            mock.Mock(),
+        )
+        frames = np.full((3, 2, 7, 3), 17, np.uint16)
+        with (
+            mock.patch.object(ops, "_resolve_backend", return_value=cuda),
+            mock.patch.object(ops, "sigma_clip_fused_chunk_compiled_cuda",
+                              side_effect=CustomOpResourceExhaustedError("too large")),
+            mock.patch.object(backend_registry, "resolve_after_resource_exhausted",
+                              return_value=backend_registry.BackendSelection(None, None)),
+            mock.patch.object(ops, "debug_enabled", return_value=True),
+            mock.patch.object(ops, "_debug_log") as log,
+        ):
+            result = ops.sigma_clip_window(frames)
+        np.testing.assert_array_equal(result, 17)
+        log.assert_called_with("sigma_clip_window: backend=numpy")
+
     def test_sigma_clip_fused_chunk_cuda_requires_full_pixels(self) -> None:
         """CUDA wrapper validates RGB zero-skip shape before launching kernels."""
         if not build_info().get("cuda"):

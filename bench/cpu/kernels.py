@@ -211,7 +211,9 @@ DEFAULT_CASES = [
     "sigma_clip_fused_chunk_skip_zero_rgb_compiled",
 ]
 GROUND_MEDIAN_CASES = ("median5_ground", "median5_ground_stacked")
-CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES, "sigma_clip_window_rgb_compiled"]
+GROUND_SIGMA_CASES = ("sigma_clip_ground", "sigma_clip_ground_stacked")
+CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES,
+              "sigma_clip_window_rgb_compiled", *GROUND_SIGMA_CASES]
 SUITE_ID = "cpu.kernels"
 
 
@@ -1682,14 +1684,41 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         if (len(frames) != 5 or frames[0].dtype != np.uint16
                 or frames[0].ndim != 3 or frames[0].shape[2] != 3):
             raise ValueError("median5 benchmarks require five uint16 RGB frames")
-    if ground_median:
+    ground_sigma = any(case in GROUND_SIGMA_CASES for case in requested_cases or ())
+    if ground_median or ground_sigma:
         shared = np.random.default_rng(args.seed).random(
             frames[0].shape[:2], dtype=np.float32
         ) < args.mask_density
+    if ground_median:
         registry["median5_ground"] = lambda: median_ops.masked_median_frames(frames, shared)
         registry["median5_ground_stacked"] = lambda: median_ops.masked_median(
             np.stack(frames), np.stack([shared] * 5, dtype=np.uint8),
         )
+    sigma_backends: list[str] = []
+    if ground_sigma:
+        if frames[0].ndim != 3 or frames[0].shape[2] != 3:
+            raise ValueError("sigma_clip_ground requires RGB frames")
+
+        def bench_ground_stacked():
+            stack = np.stack(frames).reshape(len(frames), -1)
+            masks = np.stack([shared] * len(frames), dtype=np.uint8)
+            expanded = np.repeat(masks.reshape(len(frames), -1), 3, axis=1)
+            mean, backend = sigma_clip_chunk_ops._run_fused_chunk(
+                stack, args.sigma_rej_high, args.sigma_rej_low, 5, expanded,
+                skip_zero_rgb=False, channels=3, mean_only=True,
+            )
+            sigma_backends.append(backend)
+            return mean.reshape(frames[0].shape).astype(frames[0].dtype)
+
+        def bench_ground():
+            result, backend = sigma_clip_chunk_ops._run_window(
+                frames, shared, args.sigma_rej_high, args.sigma_rej_low, 5,
+            )
+            sigma_backends.append(backend)
+            return result
+
+        registry["sigma_clip_ground_stacked"] = bench_ground_stacked
+        registry["sigma_clip_ground"] = bench_ground
 
     executed_isa = None
     if requested_cases and "median5_rgb_u16" in requested_cases:
@@ -1714,12 +1743,18 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             raise ValueError(f"Unknown case: {case_name}")
 
     cases: dict[str, dict[str, Any]] = {}
+    custom_backends = {}
     for case_name in selected_cases:
+        sigma_backends.clear()
         cases[case_name] = _run_case(
             registry[case_name],
             warmup=args.warmup,
             repeat=args.repeat,
         )
+        if sigma_backends and not cases[case_name].get("skipped"):
+            measured = sigma_backends[-args.repeat:]
+            cases[case_name]["backend_samples"] = measured
+            custom_backends[case_name] = ", ".join(sorted(set(measured)))
     if executed_isa is not None:
         cases["median5_rgb_u16"]["isa"] = executed_isa
     median_chunk_count = (
@@ -1760,6 +1795,8 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         "input_source": input_source,
         "results": cases,
     }
+    if custom_backends:
+        report["custom_backends"] = custom_backends
     return report
 
 
