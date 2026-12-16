@@ -22,11 +22,14 @@ from hoshicore.component.image_io import scan_all_exif
 from hoshicore.engine.executor import DAGExecutionError
 from hoshicore.engine.preflight import PreflightAction, CheckResult
 from hoshicore.engine.wiring import run_from_yaml
-# 导入图标资源
-from ui import resource
+# 导入图标资源（ui/resource.py 是 Git LFS 文件，缺失时仅禁用图标）
+from ui import load_qt_resources
 # 导入自定义组件
 from ui.UILibs import CategoryDialog, ClickableLabel, exifCheckDialog
 from ui.progress_tracker import QtSignalTracker
+
+
+load_qt_resources()
 
 
 def _format_exception_chain(exc: BaseException) -> str:
