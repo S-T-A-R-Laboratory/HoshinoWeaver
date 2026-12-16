@@ -13,6 +13,11 @@
 #include <type_traits>
 #include <vector>
 
+// Match NumPy's two rounding steps even on MSVC versions that contract by default.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma fp_contract(off)
+#endif
+
 namespace {
 
 template <typename T>

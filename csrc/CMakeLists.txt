@@ -47,8 +47,12 @@ add_library(hnw_ops_cpu_alignment STATIC
     ops/cpu/alignment/matching_bidirectional_nearest_ops.cpp
 )
 
-# Token arithmetic must round like NumPy even on targets with FMA.
-set_property(SOURCE ops/cpu/alignment/asterism_match_ops.cpp APPEND PROPERTY
+# Round products separately like NumPy. Contraction can change a token or
+# move a Sigma Clip cutoff across an integer before floor/ceil.
+set_property(SOURCE
+    ops/cpu/alignment/asterism_match_ops.cpp
+    ops/cpu/sigma_clip/sigma_clip_chunk_ops.cpp
+    APPEND PROPERTY
     COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>"
 )
 

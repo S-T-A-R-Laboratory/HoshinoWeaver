@@ -85,8 +85,9 @@ __global__ void sigma_clip_fused_chunk_kernel(const T* stack, const uint8_t* mas
         const double mu = cur_sum / cur_n;
         const double var = (cur_sq - cur_sum * cur_sum / cur_n) / (cur_n - 1.0);
         const double std_val = sqrt(fmax(var, 0.0));
-        const double high = fmin(floor(mu + std_val * rej_high), dtype_max);
-        const double low = fmax(ceil(mu - std_val * rej_low), dtype_min);
+        // Match NumPy: round the product before the addition or subtraction.
+        const double high = fmin(floor(mu + __dmul_rn(std_val, rej_high)), dtype_max);
+        const double low = fmax(ceil(mu - __dmul_rn(std_val, rej_low)), dtype_min);
 
         double rej_sum = 0.0;
         double rej_sq = 0.0;

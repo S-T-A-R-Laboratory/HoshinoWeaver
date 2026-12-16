@@ -367,6 +367,36 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
                     for got, ref in zip(actual, expected, strict=True):
                         np.testing.assert_array_equal(got, ref)
 
+    def _check_cutoff_rounding(self, fused, channels: int) -> None:
+        # Round the product before adding/subtracting, as in NumPy.
+        # ceil(15 - 10 * 1.4) is 1 (2 with FMA).
+        # floor(0.8 + 1.5 * 2.8) is 4 (5 with FMA).
+        cases = (
+            ([1, 8, 20, 22, 24], 3.0, 1.4, 5, (75, 1525, 5)),
+            ([5, 5, 3, 2, 2, 1, 1, 1] + [0] * 17, 2.8, 3.0, 1, (10, 20, 23)),
+        )
+        for samples, high, low, iterations, expected in cases:
+            for dtype in (np.uint8, np.uint16):
+                with self.subTest(high=high, low=low, dtype=dtype, channels=channels):
+                    stack = np.repeat(np.array(samples, dtype)[:, None], 3, axis=1)
+                    actual = fused(stack, high, low, iterations, None, False, channels)
+                    for values, value in zip(actual, expected, strict=True):
+                        np.testing.assert_array_equal(values, np.full(3, value))
+
+    def test_numpy_cutoff_rounding(self) -> None:
+        self._check_cutoff_rounding(sigma_clip_chunk_ops.sigma_clip_fused_chunk_numpy, 3)
+
+    def test_cpu_cutoff_rounding(self) -> None:
+        fused = self._compiled_module().sigma_clip_fused_chunk
+        for channels in (1, 3):  # Generic iterative loop and tiled RGB kernel.
+            self._check_cutoff_rounding(fused, channels)
+
+    def test_cuda_cutoff_rounding(self) -> None:
+        module = self._compiled_module()
+        if not build_info().get("cuda") or not module.cuda_memory_info().get("available"):
+            self.skipTest("CUDA runtime unavailable")
+        self._check_cutoff_rounding(module.sigma_clip_fused_chunk_cuda, 3)
+
     def test_numpy_preserves_singleton_when_other_pixels_keep_iterating(self) -> None:
         # The first column clips to 200, the second to 2. Re-evaluating a
         # singleton with a fake count of two restores all three original values.
