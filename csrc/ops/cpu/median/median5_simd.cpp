@@ -132,27 +132,37 @@ inline Samples masked_median(Samples a, Samples b, Samples c, Samples d, Samples
 
 } // namespace
 
-void median5_rgb_tiles(const uint16_t* stack, const uint8_t* masks, uint16_t* out, int64_t stride,
-                       int64_t pixels) {
+void median5_rgb_tiles(const Median5Input& input, uint16_t* out, int64_t begin, int64_t end) {
     constexpr int lanes = sizeof(Samples) / sizeof(uint16_t);
-    const auto plane = 3 * stride;
-    for (int64_t p = 0; p < pixels; p += 16) {
-        const Mask a = load_mask(masks + p), b = load_mask(masks + p + stride);
-        const Mask c = load_mask(masks + p + 2 * stride), d = load_mask(masks + p + 3 * stride);
-        const Mask e = load_mask(masks + p + 4 * stride);
-        const Mask count = add(add(a, b), add(add(c, d), e));
-        const auto* src = stack + 3 * p;
+    const auto stride = input.mask_stride;
+    for (int64_t p = begin; p < end; p += 16) {
+        const auto read = [&](int frame, int i) { return load(input.frames[frame] + 3 * p + i); };
+        const auto median = [&](int i) {
+            return median5(read(0, i), read(1, i), read(2, i), read(3, i), read(4, i));
+        };
         auto* dst = out + 3 * p;
+        if (stride == 0) {
+            // A shared mask admits either all five samples or none at each pixel.
+            for (int i = 0; i < 48; i += lanes) {
+                auto value = median(i);
+                if (input.masks)
+                    value = select(equals(expand(load_mask(input.masks + p), i), 0), fill(), value);
+                store(dst + i, value);
+            }
+            continue;
+        }
+        const auto* masks = input.masks + p;
+        const Mask a = load_mask(masks), b = load_mask(masks + stride);
+        const Mask c = load_mask(masks + 2 * stride), d = load_mask(masks + 3 * stride);
+        const Mask e = load_mask(masks + 4 * stride);
+        const Mask count = add(add(a, b), add(add(c, d), e));
         if (all_valid(count)) {
             for (int i = 0; i < 48; i += lanes)
-                store(dst + i,
-                      median5(load(src + i), load(src + i + plane), load(src + i + 2 * plane),
-                              load(src + i + 3 * plane), load(src + i + 4 * plane)));
+                store(dst + i, median(i));
         } else {
             for (int i = 0; i < 48; i += lanes) {
                 const auto sample = [&](int frame, Mask valid) {
-                    return select(equals(expand(valid, i), 0), fill(),
-                                  load(src + i + frame * plane));
+                    return select(equals(expand(valid, i), 0), fill(), read(frame, i));
                 };
                 store(dst + i, masked_median(sample(0, a), sample(1, b), sample(2, c), sample(3, d),
                                              sample(4, e), expand(count, i)));

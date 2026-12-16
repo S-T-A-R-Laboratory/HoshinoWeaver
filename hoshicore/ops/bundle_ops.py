@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 from loguru import logger
 
-from .._custom_op import masked_median, sigma_clip_fused_chunk
+from .._custom_op import masked_median, masked_median_frames, sigma_clip_fused_chunk
 from ..component.data_container import DTYPE_UPSCALE_MAP, FloatImage
 from ..component.merger import MaxMerger, MeanMerger
 from ..component.norma.bundle import (BAAlignmentPlan, BundleAdjustmentError,
@@ -237,6 +237,9 @@ def _median_bundle_window(camera: Any, spec: BundleWindowSpec,
                           map_scale: float,
                           participation_mask: Optional[np.ndarray] = None,
                           ) -> np.ndarray:
+    if camera is None:
+        frames = tuple(images[source.index] for source in spec.sources)
+        return masked_median_frames(frames, participation_mask)
     stack, masks = _collect_bundle_window_stack(
         camera, spec, images, output_size, map_scale, participation_mask)
     return masked_median(stack, masks)
@@ -1060,7 +1063,7 @@ class BundleWindowMaxStackOp(_BundleWindowStackOp):
 
 @register_op()
 class BundleWindowMedianStackOp(_BundleWindowStackOp):
-    """Remap and materialize one window for an exact masked median."""
+    """Compute an exact masked median, remapping only when a camera is supplied."""
 
     @staticmethod
     def _reduce_window(camera, spec, images, output_size, map_scale, configs,

@@ -17,9 +17,14 @@ template <typename T, typename Order> inline void sort5(T& a, T& b, T& c, T& d, 
     order(b, c);
 }
 
+struct Median5Input {
+    const uint16_t* frames[5];
+    const uint8_t* masks; // nullptr means all valid
+    int64_t mask_stride;  // zero for one shared spatial mask
+};
+
 #if defined(HNW_CPU_AVX2) || (defined(__aarch64__) && defined(__ARM_NEON))
-// One or more complete 16-pixel tiles. The frame stride is measured in pixels.
-void median5_rgb_tiles(const uint16_t* stack, const uint8_t* masks, uint16_t* out, int64_t stride,
-                       int64_t pixels);
+// [begin, end) contains complete 16-pixel tiles.
+void median5_rgb_tiles(const Median5Input& input, uint16_t* out, int64_t begin, int64_t end);
 #endif
 } // namespace hnw::cpu

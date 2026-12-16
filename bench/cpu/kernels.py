@@ -210,7 +210,8 @@ DEFAULT_CASES = [
     "sigma_clip_fused_chunk_compiled",
     "sigma_clip_fused_chunk_skip_zero_rgb_compiled",
 ]
-CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", "sigma_clip_window_rgb_compiled"]
+GROUND_MEDIAN_CASES = ("median5_ground", "median5_ground_stacked")
+CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES, "sigma_clip_window_rgb_compiled"]
 SUITE_ID = "cpu.kernels"
 
 
@@ -1676,11 +1677,22 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             )
         )
 
-    executed_isa = None
-    if requested_cases and "median5_rgb_u16" in requested_cases:
+    ground_median = any(case in GROUND_MEDIAN_CASES for case in requested_cases or ())
+    if ground_median or (requested_cases and "median5_rgb_u16" in requested_cases):
         if (len(frames) != 5 or frames[0].dtype != np.uint16
                 or frames[0].ndim != 3 or frames[0].shape[2] != 3):
-            raise ValueError("median5_rgb_u16 requires five uint16 RGB frames")
+            raise ValueError("median5 benchmarks require five uint16 RGB frames")
+    if ground_median:
+        shared = np.random.default_rng(args.seed).random(
+            frames[0].shape[:2], dtype=np.float32
+        ) < args.mask_density
+        registry["median5_ground"] = lambda: median_ops.masked_median_frames(frames, shared)
+        registry["median5_ground_stacked"] = lambda: median_ops.masked_median(
+            np.stack(frames), np.stack([shared] * 5, dtype=np.uint8),
+        )
+
+    executed_isa = None
+    if requested_cases and "median5_rgb_u16" in requested_cases:
         window = np.stack(frames)
         rng = np.random.default_rng(args.seed)
         masks = np.empty(window.shape[:3], dtype=np.uint8)

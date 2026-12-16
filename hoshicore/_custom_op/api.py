@@ -33,7 +33,7 @@ from hoshicore._custom_op.ops.max import (
     max_combine,
     threshold_max_merge,
 )
-from hoshicore._custom_op.ops.median import median_reduce_chunk, masked_median
+from hoshicore._custom_op.ops.median import median_reduce_chunk, masked_median, masked_median_frames
 from hoshicore._custom_op.ops.noise import (
     equalize_noise_correct,
     noise_equalization_params,
@@ -75,6 +75,7 @@ __all__ = [
     "median_filter_2d",
     "median_reduce_chunk",
     "masked_median",
+    "masked_median_frames",
     "median_star_mask",
     "noise_equalization_params",
     "noise_fill_local_mean",

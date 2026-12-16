@@ -56,6 +56,12 @@ def _try_median5_rgb_u16(stack: np.ndarray, masks: np.ndarray) -> tuple[np.ndarr
         if debug_enabled():
             _debug_log("masked_median: general path for this shape, dtype or layout")
         return None
+    return _run_median5_cpu(stack, masks)
+
+
+def _run_median5_cpu(
+    frames: np.ndarray | Sequence[np.ndarray], masks: np.ndarray | None
+) -> tuple[np.ndarray, str] | None:
     selection = _resolve_backend(
         "masked_median", _fallback_preference(), load_module=_load_compiled_module_result
     )
@@ -63,13 +69,46 @@ def _try_median5_rgb_u16(stack: np.ndarray, masks: np.ndarray) -> tuple[np.ndarr
         if debug_enabled():
             _debug_log(f"masked_median: {selection.reason or selection.reason_code}")
         return None
-    _apply_compiled_threads("masked_median", stack)
-    result, isa = selection.module.masked_median5_rgb_u16(
-        stack, masks, cpu_isa_preference() == "generic"
-    )
+    if isinstance(frames, np.ndarray):
+        kernel = selection.module.masked_median5_rgb_u16
+        sample = frames
+    else:
+        kernel = getattr(selection.module, "masked_median5_rgb_u16_frames", None)
+        if kernel is None:  # Older extensions still accept a contiguous stack.
+            return None
+        sample = frames[0]
+    _apply_compiled_threads("masked_median", sample)
+    result, isa = kernel(frames, masks, cpu_isa_preference() == "generic")
     if debug_enabled():
         _debug_log(f"masked_median: cpu ISA={isa}")
     return result, isa
+
+
+def masked_median_frames(
+    frames: Sequence[np.ndarray], mask: np.ndarray | None = None
+) -> np.ndarray:
+    """Reduce same-coordinate frames with one optional spatial mask shared by all."""
+    frames = tuple(frames)
+    if not frames:
+        raise ValueError("masked_median_frames: expected at least one frame")
+    shape = frames[0].shape
+    if mask is not None:
+        if mask.shape != shape[:2]:
+            raise ValueError("masked_median_frames: mask must match the spatial shape")
+        # A prepared boolean ROI already has one byte per pixel.
+        if mask.dtype not in (np.bool_, np.uint8):
+            mask = mask != 0
+        mask = np.ascontiguousarray(mask).view(np.uint8)
+    if (len(frames) == 5 and len(shape) == 3 and shape[2] == 3
+            and all(f.shape == shape and f.dtype == np.uint16 and f.flags.c_contiguous
+                    and f.flags.aligned for f in frames)):
+        native = _run_median5_cpu(frames, mask)
+        if native is not None:
+            return native[0]
+    stack = np.stack(frames, dtype=frames[0].dtype)
+    masks = np.empty(stack.shape[:3], dtype=np.uint8)
+    masks[:] = 1 if mask is None else mask
+    return masked_median(stack, masks)
 
 
 def _masked_median_numpy(stack: np.ndarray, masks: np.ndarray) -> np.ndarray:

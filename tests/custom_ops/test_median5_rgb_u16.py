@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from hoshicore._custom_op import _dispatch, build_info, masked_median
+from hoshicore._custom_op import _dispatch, build_info, masked_median, masked_median_frames
 from hoshicore._custom_op.ops import median as median_ops
 
 
@@ -163,3 +163,74 @@ def test_native_validates_shapes(native):
         native.masked_median5_rgb_u16(stack[:4], masks)
     with pytest.raises(TypeError):
         native.masked_median5_rgb_u16(stack.astype(np.uint8), masks)
+
+
+@pytest.mark.parametrize("generic", [False, True])
+def test_shared_mask_frames_match_reference(native, generic):
+    for h, w in ((1, 15), (1, 16), (17, 4097)):
+        stack, masks = _window(h, w)
+        frames = tuple(frame.copy() for frame in stack)
+        for mask in (None, masks[0] * 255, np.zeros_like(masks[0])):
+            valid = np.broadcast_to(1 if mask is None else mask, stack.shape[:3])
+            actual, isa = native.masked_median5_rgb_u16_frames(frames, mask, generic)
+            assert isa == ("generic" if generic or h * w < 16 else native.median5_auto_isa())
+            np.testing.assert_array_equal(actual, _reference(stack, valid))
+        np.testing.assert_array_equal(frames, stack)
+
+
+@pytest.mark.parametrize("policy", ["auto", "generic"])
+def test_shared_mask_wrapper_avoids_stack(native, monkeypatch, policy):
+    stack, masks = _window(3, 33)
+    frames = tuple(frame.copy() for frame in stack)
+    mask = masks[0].astype(bool)
+    expected = _reference(stack, np.broadcast_to(mask, stack.shape[:3]))
+    kernel = native.masked_median5_rgb_u16_frames
+    calls = []
+
+    def run(items, valid, generic):
+        assert all(item is ref for item, ref in zip(items, frames, strict=True))
+        assert np.shares_memory(valid, mask)
+        calls.append(generic)
+        return kernel(items, valid, generic)
+
+    monkeypatch.setenv("HNW_CUSTOM_OPS_ISA", policy)
+    monkeypatch.setattr(native, "masked_median5_rgb_u16_frames", run)
+    np.testing.assert_array_equal(masked_median_frames(frames, mask), expected)
+    assert calls == [policy == "generic"]
+
+
+def test_shared_mask_frames_validate_layout(native):
+    stack, masks = _window(2, 17)
+    frames = tuple(stack)
+    with pytest.raises(TypeError):
+        native.masked_median5_rgb_u16_frames(frames[:4], None)
+    with pytest.raises(TypeError):
+        native.masked_median5_rgb_u16_frames((*frames[:4], frames[4][:, ::-1]), None)
+    with pytest.raises(ValueError, match="frames"):
+        native.masked_median5_rgb_u16_frames((*frames[:4], frames[4][:1]), None)
+    with pytest.raises(ValueError, match="mask"):
+        native.masked_median5_rgb_u16_frames(frames, masks[0, :1])
+
+
+def test_shared_mask_frames_fallback_and_errors(monkeypatch):
+    stack, masks = _window(2, 33)
+    frames = tuple(stack)
+    mask = masks[0].astype(bool)
+    expected = _reference(stack, np.broadcast_to(mask, stack.shape[:3]))
+    monkeypatch.setattr(median_ops, "_fallback_preference", lambda: "cpu")
+    old = SimpleNamespace(masked_median5_rgb_u16=lambda *args: (expected, "generic"))
+    for module in (None, old):
+        monkeypatch.setattr(median_ops, "_load_compiled_module_result", lambda: (module, None))
+        np.testing.assert_array_equal(masked_median_frames(frames, mask), expected)
+
+    def fail(*args):
+        raise RuntimeError("frame kernel failed")
+
+    old.masked_median5_rgb_u16_frames = fail
+    with pytest.raises(RuntimeError, match="frame kernel failed"):
+        masked_median_frames(frames, mask)
+    monkeypatch.setattr(median_ops, "_fallback_preference", lambda: "numpy")
+    for items in (frames, frames[:4], tuple(f[:, ::-1] for f in frames)):
+        valid = np.broadcast_to(mask, (len(items), *mask.shape))
+        np.testing.assert_array_equal(masked_median_frames(items, mask),
+                                      _reference(np.stack(items), valid))

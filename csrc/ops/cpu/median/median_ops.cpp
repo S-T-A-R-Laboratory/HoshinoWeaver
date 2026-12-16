@@ -6,11 +6,14 @@
 #include "median5_simd.h"
 
 #include <pybind11/numpy.h>
+#include <pybind11/stl.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -34,24 +37,26 @@ inline void order_samples(uint16_t& a, uint16_t& b) {
 }
 
 // The spatial mask applies to all three channels. Black pixels remain valid.
-void median5_generic(const uint16_t* stack, const uint8_t* masks, uint16_t* out, int64_t stride,
-                     int64_t pixels) {
-    for (int64_t p = 0; p < pixels; ++p) {
-        const bool a = masks[p] != 0, b = masks[p + stride] != 0, c = masks[p + 2 * stride] != 0;
-        const bool d = masks[p + 3 * stride] != 0, e = masks[p + 4 * stride] != 0;
+void median5_generic(const hnw::cpu::Median5Input& input, uint16_t* out, int64_t begin,
+                     int64_t end) {
+    for (int64_t p = begin; p < end; ++p) {
+        const auto valid = [&](int f) {
+            return !input.masks || input.masks[f * input.mask_stride + p] != 0;
+        };
+        const bool a = valid(0), b = valid(1), c = valid(2), d = valid(3), e = valid(4);
         const int count = a + b + c + d + e;
         for (int ch = 0; ch < 3; ++ch) {
-            const auto* src = stack + 3 * p + ch;
-            uint16_t v0 = a ? src[0] : UINT16_MAX;
-            uint16_t v1 = b ? src[3 * stride] : UINT16_MAX;
-            uint16_t v2 = c ? src[6 * stride] : UINT16_MAX;
-            uint16_t v3 = d ? src[9 * stride] : UINT16_MAX;
-            uint16_t v4 = e ? src[12 * stride] : UINT16_MAX;
+            const auto i = 3 * p + ch;
+            uint16_t v0 = a ? input.frames[0][i] : UINT16_MAX;
+            uint16_t v1 = b ? input.frames[1][i] : UINT16_MAX;
+            uint16_t v2 = c ? input.frames[2][i] : UINT16_MAX;
+            uint16_t v3 = d ? input.frames[3][i] : UINT16_MAX;
+            uint16_t v4 = e ? input.frames[4][i] : UINT16_MAX;
             hnw::cpu::sort5(v0, v1, v2, v3, v4, order_samples);
             // With no contributors v0 is the original window's max-value fill.
             const auto low = count <= 2 ? v0 : (count <= 4 ? v1 : v2);
             const auto high = count <= 1 ? v0 : (count <= 3 ? v1 : v2);
-            out[3 * p + ch] = median_average(low, high);
+            out[i] = median_average(low, high);
         }
     }
 }
@@ -70,17 +75,9 @@ const auto& median5_dispatch() {
     return dispatch;
 }
 
-py::tuple masked_median5_rgb_u16(const py::array_t<uint16_t, py::array::c_style>& stack,
-                                 const py::array_t<uint8_t, py::array::c_style>& masks,
-                                 bool generic) {
-    if (stack.ndim() != 4 || stack.shape(0) != 5 || stack.shape(3) != 3 || masks.ndim() != 3 ||
-        masks.shape(0) != 5 || masks.shape(1) != stack.shape(1) ||
-        masks.shape(2) != stack.shape(2)) {
-        throw std::invalid_argument("median5_rgb_u16: expected (5,H,W,3) stack and (5,H,W) masks");
-    }
-    py::array_t<uint16_t> result({stack.shape(1), stack.shape(2), stack.shape(3)});
-    const auto* input = stack.data();
-    const auto* valid = masks.data();
+py::tuple run_median5(const hnw::cpu::Median5Input& input, ssize_t height, ssize_t width,
+                      bool generic) {
+    py::array_t<uint16_t> result({height, width, ssize_t{3}});
     auto* out = result.mutable_data();
     const ssize_t pixels = result.size() / 3;
     constexpr ssize_t block = 4096;
@@ -94,12 +91,50 @@ py::tuple masked_median5_rgb_u16(const py::array_t<uint16_t, py::array::c_style>
 #pragma omp parallel for schedule(static) if (pixels >= 65536)
 #endif
         for (ssize_t p = 0; p < full; p += block) {
-            kernel.run(input + 3 * p, valid + p, out + 3 * p, pixels, std::min(block, full - p));
+            kernel.run(input, out, p, std::min(p + block, full));
         }
         if (full < pixels)
-            median5_generic(input + 3 * full, valid + full, out + 3 * full, pixels, pixels - full);
+            median5_generic(input, out, full, pixels);
     }
     return py::make_tuple(result, kernel.isa.name);
+}
+
+py::tuple masked_median5_rgb_u16(const py::array_t<uint16_t, py::array::c_style>& stack,
+                                 const py::array_t<uint8_t, py::array::c_style>& masks,
+                                 bool generic) {
+    if (stack.ndim() != 4 || stack.shape(0) != 5 || stack.shape(3) != 3 || masks.ndim() != 3 ||
+        masks.shape(0) != 5 || masks.shape(1) != stack.shape(1) ||
+        masks.shape(2) != stack.shape(2)) {
+        throw std::invalid_argument("median5_rgb_u16: expected (5,H,W,3) stack and (5,H,W) masks");
+    }
+    hnw::cpu::Median5Input input{};
+    input.mask_stride = masks.size() / 5;
+    input.masks = masks.data();
+    for (int i = 0; i < 5; ++i)
+        input.frames[i] = stack.data() + i * 3 * input.mask_stride;
+    return run_median5(input, stack.shape(1), stack.shape(2), generic);
+}
+
+py::tuple masked_median5_rgb_u16_frames(
+    const std::array<py::array_t<uint16_t, py::array::c_style>, 5>& frames,
+    const std::optional<py::array_t<uint8_t, py::array::c_style>>& mask, bool generic) {
+    // The array owners stay alive across the GIL-free parallel loop.
+    hnw::cpu::Median5Input input{};
+    for (int i = 0; i < 5; ++i) {
+        const auto& frame = frames[i];
+        if (frame.ndim() != 3 || frame.shape(2) != 3 || frame.shape(0) != frames[0].shape(0) ||
+            frame.shape(1) != frames[0].shape(1) ||
+            reinterpret_cast<uintptr_t>(frame.data()) % alignof(uint16_t) != 0)
+            throw std::invalid_argument("median5_rgb_u16: expected five aligned (H,W,3) frames");
+        input.frames[i] = frame.data();
+    }
+    const auto height = frames[0].shape(0), width = frames[0].shape(1);
+    if (mask) {
+        if (mask->ndim() != 2 || mask->shape(0) != height || mask->shape(1) != width)
+            throw std::invalid_argument("median5_rgb_u16: expected (H,W) mask");
+        input.masks = mask->data();
+    }
+    return run_median5(input, height, width, generic);
 }
 
 template <typename T>
@@ -265,6 +300,10 @@ void bind_median_ops(py::module_& m) {
     m.def("masked_median5_rgb_u16", &masked_median5_rgb_u16, py::arg("stack").noconvert(),
           py::arg("masks").noconvert(), py::arg("generic") = false,
           "Return the five-frame masked RGB median and the executed CPU ISA.");
+    m.def("masked_median5_rgb_u16_frames", &masked_median5_rgb_u16_frames,
+          py::arg("frames").noconvert(), py::arg("mask").noconvert() = py::none(),
+          py::arg("generic") = false,
+          "Reduce five separate RGB frames with an optional shared spatial mask.");
     m.def("median_reduce_chunk", &median_reduce_chunk_dispatch, py::arg("stack"),
           py::arg("skip_zero_rgb") = false,
           "Compute the per-sample median along frame axis 0 on the CPU.");

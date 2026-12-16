@@ -332,6 +332,11 @@ Apple Silicon 使用 NEON。Generic C++ 与 SIMD 共用五数排序网络，编�
 `build_info()["median5_isa"]` 表示当前策略下完整 CPU 块的指令集，旧扩展无此字段。
 启用调试日志可查看每次调用实际执行的路径或回退原因。
 
+无需重映射的地景窗口调用 `masked_median_frames(frames, mask)`，所有帧共享一张
+可选的空间掩码。五张同尺寸、连续且对齐的 uint16 RGB 帧可以直接从窗口缓存读取，
+按上述 ISA 策略归约。掩码外仍填 65535。缩短的边缘窗口、其他布局、旧扩展或
+强制 NumPy 时回到堆叠路径。天空窗口继续使用每帧各自的重映射覆盖掩码。
+
 融合 Sigma Clip 对 uint8 和 uint16 逐通道裁剪。CPU 对完整三通道输入分块计算。
 显式掩码按样本判定有效性，只有启用 `skip_zero_rgb` 才额外排除全零 RGB 像素。
 

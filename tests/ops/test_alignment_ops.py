@@ -875,6 +875,24 @@ def test_bundle_window_additional_reducers(op_class, expected):
     np.testing.assert_array_equal(result, expected)
 
 
+def test_ground_median_passes_cached_frames_and_one_mask(monkeypatch):
+    spec = bundle_ops.build_identity_window_spec(7, 3, 5)
+    images = {i: np.full((2, 17, 3), i, np.uint16) for i in range(7)}
+    mask = np.ones((2, 17), bool)
+    mask[0, ::2] = False
+    reduce_frames = Mock(wraps=bundle_ops.masked_median_frames)
+    monkeypatch.setattr(bundle_ops, "masked_median_frames", reduce_frames)
+    result = BundleWindowMedianStackOp._reduce_window(
+        None, spec, images, (17, 2), 0.5, {}, mask)
+    reduce_frames.assert_called_once()
+    frames, valid = reduce_frames.call_args.args
+    assert len(frames) == 5
+    assert all(frame is images[i] for i, frame in enumerate(frames, 1))
+    assert valid is mask
+    np.testing.assert_array_equal(result[mask], 3)
+    np.testing.assert_array_equal(result[~mask], 65535)
+
+
 def test_bundle_window_sigma_clip_rejects_outlier():
     camera = _WindowCamera()
     frames = tuple(_frame(index) for index in range(5))
