@@ -34,9 +34,10 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFrame,
 
 
 from ui.UILibs import ClickableLabel, DoubleSlider, ImgTreeWidget, hoverDisplayButton,imgDisplayQFrame,ClickableLabel
-from ui import load_qt_resources
+from ui import require_qt_resources
 
-load_qt_resources()
+require_qt_resources()
+from ui import resource
 
 
 class Ui_HNW(object):

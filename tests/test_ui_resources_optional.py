@@ -1,46 +1,37 @@
-"""Tests for optional Qt icon resource loading (ui/resource.py is a Git LFS file)."""
-
-import subprocess
-import sys
-import types
-import warnings
+from pathlib import Path
 
 import pytest
 
 import ui
 
 
-def test_load_qt_resources_returns_false_when_resource_missing(monkeypatch):
-    monkeypatch.setattr(ui, "_WARNED_MISSING_RESOURCE", False)
-    monkeypatch.setitem(sys.modules, "ui.resource", None)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        assert ui.load_qt_resources() is False
-    assert any("git lfs pull" in str(w.message) for w in caught)
+def test_require_qt_resources_raises_clear_error_when_missing(tmp_path):
+    with pytest.raises(RuntimeError) as excinfo:
+        ui.require_qt_resources(tmp_path / "resource.py")
+    message = str(excinfo.value)
+    assert "Missing Qt resource file" in message
+    assert "git lfs install" in message
+    assert "git lfs pull" in message
 
 
-def test_load_qt_resources_returns_true_when_module_present(monkeypatch):
-    monkeypatch.setitem(sys.modules, "ui.resource", types.ModuleType("ui.resource"))
-    assert ui.load_qt_resources() is True
-
-
-def test_gui_modules_import_when_resource_module_is_missing():
-    try:
-        from PySide6 import QtCore  # noqa: F401
-    except ImportError as exc:
-        pytest.skip(f"PySide6 Qt libraries unavailable: {exc}")
-    code = (
-        "import sys\n"
-        "sys.modules['ui.resource'] = None\n"
-        "from ui.UI import Ui_HNW\n"
-        "from ui.UIUtils import SlotHandler\n"
-        "from ui.about_dialog import AboutDialog\n"
-        "assert Ui_HNW and SlotHandler and AboutDialog\n"
+def test_require_qt_resources_raises_clear_error_for_lfs_pointer(tmp_path):
+    pointer = tmp_path / "resource.py"
+    pointer.write_text(
+        "version https://git-lfs.github.com/spec/v1\n"
+        "oid sha256:0000000000000000000000000000000000000000000000000000000000000000\n"
+        "size 123\n",
+        encoding="utf-8",
     )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
+    with pytest.raises(RuntimeError) as excinfo:
+        ui.require_qt_resources(pointer)
+    message = str(excinfo.value)
+    assert "still a Git LFS pointer" in message
+    assert "git lfs install" in message
+    assert "git lfs pull" in message
+
+
+def test_require_qt_resources_accepts_fetched_file(tmp_path):
+    fetched = tmp_path / "resource.py"
+    fetched.write_text("# compiled Qt resource module\n", encoding="utf-8")
+    ui.require_qt_resources(fetched)
+

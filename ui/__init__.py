@@ -2,33 +2,31 @@
 
 from __future__ import annotations
 
-import warnings
+from pathlib import Path
 
-_WARNED_MISSING_RESOURCE = False
+_LFS_POINTER_HEADER = "version https://git-lfs.github.com/spec/v1"
 
 
-def load_qt_resources() -> bool:
-    """Import the compiled Qt resource module when it is available.
+def require_qt_resources(path: Path | None = None) -> None:
+    """Check that the compiled Qt resource module was fetched from Git LFS.
 
-    ``ui/resource.py`` is stored in Git LFS.  A checkout without the LFS
-    object (or a source archive that omits it) either has no
-    ``ui/resource.py`` or leaves the LFS pointer text in place, so a plain
-    ``from ui import resource`` fails with ImportError or SyntaxError.  The
-    GUI still works without the compiled icons, so report the missing
-    resource once as a warning instead of crashing at import time.
+    ``ui/resource.py`` is stored in Git LFS. A checkout without ``git lfs pull``
+    either has no file or leaves the LFS pointer text in place. Both would fail
+    later with an unclear ImportError or SyntaxError, so fail early with the
+    command that fetches the file.
     """
-    global _WARNED_MISSING_RESOURCE
+    resource_path = path if path is not None else Path(__file__).with_name("resource.py")
+    hint = (
+        "Install Git LFS and fetch the repository assets, then start "
+        "HoshinoWeaver again:\n  git lfs install\n  git lfs pull"
+    )
+    if not resource_path.is_file():
+        raise RuntimeError(f"Missing Qt resource file {resource_path}. {hint}")
     try:
-        from . import resource  # noqa: F401  — registers the Qt icon resources
-    except (ImportError, SyntaxError) as exc:
-        if not _WARNED_MISSING_RESOURCE:
-            _WARNED_MISSING_RESOURCE = True
-            warnings.warn(
-                "Qt icon resources are unavailable (ui/resource.py is a Git "
-                "LFS file; run 'git lfs pull' to fetch it). The GUI will "
-                f"start without its icons: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-        return False
-    return True
+        first_line = resource_path.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+    except (OSError, IndexError) as exc:
+        raise RuntimeError(f"Could not read Qt resource file {resource_path}: {exc}. {hint}") from exc
+    if first_line.strip() == _LFS_POINTER_HEADER:
+        raise RuntimeError(
+            f"{resource_path} is still a Git LFS pointer, not the fetched resource file. {hint}"
+        )

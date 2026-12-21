@@ -96,6 +96,7 @@ HoshinoWeaver (织此星辰, HNW) 是一个为天文摄影设计的通用图像�
 
 - 至少需要 Python >= 3.10 的环境。
 - 在项目目录下运行 `pip install -r requirements.txt` 安装依赖包。
+- 图形界面使用 Git LFS 存储资源文件（`ui/resource.py` 等）。首次从源码运行前请安装 [Git LFS](https://git-lfs.com/) 并执行 `git lfs install` 和 `git lfs pull`；若 `ui/resource.py` 缺失或仍是 LFS 指针文件，程序会提示获取方法后退出。
 - 运行 `python "HoshinoWeaver desktop.py"` 启动图形界面，或运行 `python launcher.py --help` 查看 CLI 的运行参数。
 - 项目包含可选的 C++/CUDA 加速算子，可以通过 `python csrc/build_ops.py` 构建加速算子。无编译环境时会自动回退到 NumPy 实现。
 
