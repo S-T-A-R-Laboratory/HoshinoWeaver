@@ -35,3 +35,20 @@ def test_require_qt_resources_accepts_fetched_file(tmp_path):
     fetched.write_text("# compiled Qt resource module\n", encoding="utf-8")
     ui.require_qt_resources(fetched)
 
+
+def test_require_qt_resources_skips_check_in_packaged_build(monkeypatch):
+    monkeypatch.setattr(ui.sys, "frozen", True, raising=False)
+    ui.require_qt_resources()
+
+
+def test_require_qt_resources_propagates_unrelated_io_errors(tmp_path, monkeypatch):
+    resource = tmp_path / "resource.py"
+    resource.write_text("# compiled Qt resource module\n", encoding="utf-8")
+
+    def fail_open(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "open", fail_open)
+    with pytest.raises(PermissionError):
+        ui.require_qt_resources(resource)
+
