@@ -76,6 +76,7 @@ The current latest version is `v1.1.0 "Lyra"`. Download it from the [official we
 
 - Requires Python >= 3.10.
 - Run `pip install -r requirements.txt` in the project directory to install dependencies.
+- The GUI stores resource files (including `ui/resource.py`) in Git LFS. Before running from source, install [Git LFS](https://git-lfs.com/) and run `git lfs install` and `git lfs pull`; if `ui/resource.py` is missing or still an LFS pointer, the app exits with instructions.
 - Run `python "HoshinoWeaver desktop.py"` to launch the GUI, or run `python launcher.py --help` to view CLI options.
 - The project includes optional C++/CUDA accelerated operators. Build them with `python csrc/build_ops.py`. The system automatically falls back to NumPy implementations when no compiler is available.
 

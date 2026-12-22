@@ -11,8 +11,11 @@ from PySide6.QtWidgets import (
 )
 
 from hoshicore.component.utils import ORG_NAME, RELEASE_NAME, SOFTWARE_NAME, VERSION
-from ui import resource  # noqa: F401  — registers Qt icon resources
+from ui import require_qt_resources
 from ui.UILibs import uQDialog
+
+require_qt_resources()
+from ui import resource
 
 _LICENSE_PATH = Path(__file__).parent.parent / "LICENSE"
 _GITHUB_URL = "https://github.com/S-T-A-R-Laboratory/HoshinoWeaver"
