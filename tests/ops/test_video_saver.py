@@ -271,6 +271,41 @@ def test_workflow_export_selection_compiles(workflow, sequence, video, codec):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source,output,level,expected_png,expected_video", [
+    (np.uint16, "uint8", 30000, [116, 1], [117, 1]),
+    (np.uint8, "uint16", 150, [38550, 514], [150, 2]),
+])
+async def test_weighted_max_exports_image_and_video_at_correct_range(
+        ffmpeg, tmp_path, monkeypatch, source, output, level, expected_png, expected_video):
+    import hoshicore.engine.wiring as wiring
+    from hoshicore.component.image_io import load_img
+
+    monkeypatch.setattr(wiring, "_load_default_settings", lambda: {})
+    files = []
+    for index, value in enumerate((level, 0)):
+        path = tmp_path / f"input{index}.tif"
+        tifffile.imwrite(path, np.full((24, 32, 3), value, source))
+        files.append(str(path))
+    result = await asyncio.wait_for(run_from_yaml(
+        str(ROOT / "hoshicore/dag/timelapse_startrail.meta.yaml"),
+        {"fnames": files}, {
+            "mode.weighted_max.window_size": 2,
+            "mode.weighted_max.fade_in": 0.5,
+            "mode.weighted_max.fade_out": 0.,
+            "enable_sequence_export": True, "output_dtype": output,
+            "output_dir": str(tmp_path / "frames"),
+            "enable_video_export": True, "video_codec": "raw_rgb",
+            "video_output_filename": str(tmp_path / "output.avi"),
+            "ffmpeg_path": ffmpeg, "video_input_color": "bt709",
+        }, route_choices={"mode": "weighted_max"}, progress=False), timeout=30)
+    for path, value in zip(result["result"], expected_png, strict=True):
+        np.testing.assert_array_equal(load_img(path), np.full((24, 32, 3), value, output), strict=True)
+    with av.open(result["video"]["path"]) as container:
+        for frame, value in zip(container.decode(video=0), expected_video, strict=True):
+            np.testing.assert_array_equal(frame.to_ndarray(format="bgr24"), value)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sequence", [False, True])
 @pytest.mark.parametrize("container_format,codec", [
     ("mp4", "h264"), ("avi", "h264"), ("avi", "raw_rgb"),

@@ -248,6 +248,7 @@ class WeightedSlidingWindowMaxOp(BaseOp):
     """加权滑窗最大值算子：序列 → 序列，每帧输出为窗口内加权逐像素最大值。
 
     权重曲线为梯形（渐入渐出），由 fade_in / fade_out 比例控制。
+    uint8、uint16 图像以 float32 加权，取最大值后舍入回原位深。
     复杂度 O(m·n·HW)：每帧需扫描整个窗口计算加权最大值。
     """
 
@@ -295,7 +296,7 @@ class WeightedSlidingWindowMaxOp(BaseOp):
                 f"got {fade_in} + {fade_out} = {fade_in + fade_out}"
             )
 
-        weights = np.array([],dtype=np.float32)
+        weights = np.array([], dtype=np.float32)
 
         total = self.length
         if total is not None:
@@ -341,9 +342,15 @@ class WeightedSlidingWindowMaxOp(BaseOp):
         # so newest frame always gets weights[n-1]
         w = weights[n - k:]
 
-        result = (frames[0].astype(np.float32) * w[0])
+        result = frames[0].astype(np.float32) * w[0]
         for i in range(1, k):
             weighted = frames[i].astype(np.float32) * w[i]
             np.maximum(result, weighted, out=result)
 
+        # Bare floats mean [0, 1] to video export. Preserve integer sample ranges
+        # for both output branches, rounding ties to even only after reduction.
+        dtype = np.result_type(*frames)
+        if dtype in (np.uint8, np.uint16):
+            np.rint(result, out=result)
+            return result.astype(dtype)
         return result

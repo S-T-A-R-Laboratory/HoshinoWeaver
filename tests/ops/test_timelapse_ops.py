@@ -417,16 +417,26 @@ def _naive_weighted_max(
 # ── WeightedSlidingWindowMaxOp Tests ──
 
 class TestWeightedSlidingWindowMaxBasic:
-    async def test_no_fade(self):
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+    async def test_integer_fade_rounds_once_to_input_depth(self, dtype):
+        # A two-frame fade-in gives the older frame weight 0.01.
+        first = np.array([[50, 150, 250, 0]], dtype=dtype)
+        second = np.array([[0, 0, 0, np.iinfo(dtype).max]], dtype=dtype)
+        first.flags.writeable = second.flags.writeable = False
+        warmup, faded = await _run_weighted_op([first, second], 2, fade_in=.5, fade_out=0.)
+        np.testing.assert_array_equal(warmup, first, strict=True)
+        expected = np.array([[0, 2, 2, np.iinfo(dtype).max]], dtype=dtype)
+        np.testing.assert_array_equal(faded, expected, strict=True)
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+    async def test_no_fade(self, dtype):
         """fade_in=0, fade_out=0 → uniform weight=1, equivalent to plain sliding max."""
         rng = np.random.default_rng(123)
-        frames = [rng.integers(0, 255, (4, 4), dtype=np.uint16) for _ in range(10)]
+        frames = [rng.integers(0, np.iinfo(dtype).max + 1, (4, 4), dtype=dtype) for _ in range(10)]
         results = await _run_weighted_op(frames, window_size=4, fade_in=0, fade_out=0)
         expected = _naive_sliding_max(frames, 4)
-        for t in range(len(frames)):
-            np.testing.assert_allclose(
-                results[t], expected[t].astype(np.float32), atol=0.01,
-                err_msg=f"Mismatch at t={t}")
+        for got, ref in zip(results, expected, strict=True):
+            np.testing.assert_array_equal(got, ref, strict=True)
 
     async def test_fade_in_only(self):
         """Oldest frames in window should be attenuated by fade-in."""
