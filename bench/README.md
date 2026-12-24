@@ -216,10 +216,14 @@ synthetic starfield。
   `--cases sigma_clip_ground_stacked,sigma_clip_ground` 对比完整地景窗口。
   前者包括拼帧、扩展通道掩码和计算均值，后者将帧序列与共享掩码传给窗口接口。
   建议从 `--frames 5 --height 1024 --width 1536 --channels 3 --dtype uint16` 开始。
+  `--cases sigma_clip_ground,sigma_clip_ground_tight` 使用同一批图像与掩码。
+  前者采用命令行的上下阈值（默认 3σ），后者固定为双侧 1.4σ，保留实际裁剪工作。
+  每个地景 Sigma 用例的 JSON 结果记录生效的 `rej_high` 和 `rej_low`。
   终端和 JSON 的 `custom_backends` 显示实际完成计算的路径，JSON 的
   `results.<case>.backend_samples` 按计时顺序记录每轮路径，不含预热。
   `cpu_rgb_window` 表示 CPU 直接读帧，`cpu` 表示常规 CPU 分块，另有 `cuda` 和
-  `numpy`。自动选择可能优先使用 CUDA。整窗收益包括减少掩码复制、整幅双精度
+  `numpy`。自动模式下，不超过 10 帧且双侧阈值均 ≥ 3σ 的窗口会跳过裁剪，
+  能直接读取 RGB 帧时优先 CPU。其他窗口可能优先 CUDA。整窗收益包括减少掩码复制、整幅双精度
   统计数组及均值计算的内存开销，不代表裁剪循环本身的加速比。
 - `python -m bench.cpu.max_stack`
   大尺寸 `max` 专项 benchmark。比较单进程 `NumPy in-place stream`、多进程 `NumPy local-reduce`、`custom op OpenMP stream`。

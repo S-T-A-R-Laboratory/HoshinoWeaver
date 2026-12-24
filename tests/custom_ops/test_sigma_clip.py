@@ -491,6 +491,90 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
             with mock.patch.object(module, "sigma_clip_rgb_window", None):
                 np.testing.assert_array_equal(ops.sigma_clip_window(frames, mask), expected)
 
+    def test_short_window_mean_matches_full_clipping(self) -> None:
+        ops = sigma_clip_chunk_ops
+        rng = np.random.default_rng(821)
+        for dtype in (np.uint8, np.uint16):
+            limit = np.iinfo(dtype).max
+            for n in range(1, 11):
+                stack = rng.integers(0, limit + 1, (n, 1, 129, 3), dtype=dtype)
+                stack[:, 0, :3] = (0, limit, limit)
+                stack[0, 0, 0] = (limit, 0, limit - 1)
+                stack[:, 0, 1] = 0
+                stack[0, 0, 2] = limit - 1
+                masks = rng.choice(np.array([0, 1, 255], np.uint8), size=stack.shape[:3])
+                masks[:, :, :3] = 255
+                masks[:, :, 3] = 0
+                for mask in (None, masks[0], masks):
+                    valid = np.broadcast_to(1 if mask is None else mask, stack.shape[:3])
+                    expanded = np.repeat(valid.reshape(n, -1), 3, axis=1).astype(np.uint8)
+                    sums, _, counts = ops.sigma_clip_fused_chunk_numpy(
+                        stack.reshape(n, -1), 3., 3., 5, expanded, channels=3)
+                    expected = np.rint(sums / np.maximum(counts, 1)).reshape(stack.shape[1:])
+                    with self.subTest(dtype=dtype, n=n, mask_dim=np.ndim(mask)):
+                        actual = ops.sigma_clip_window(tuple(stack), mask)
+                        np.testing.assert_array_equal(actual, expected.astype(dtype), strict=True)
+
+    def test_short_window_parallel_zero_pass_with_spatial_masks(self) -> None:
+        kernel = self._compiled_module().sigma_clip_rgb_window
+        rng = np.random.default_rng(452)
+        # Cross the 16,384-pixel OpenMP threshold with an uneven row width.
+        for dtype in (np.uint8, np.uint16):
+            stack = rng.integers(0, np.iinfo(dtype).max + 1, (5, 130, 131, 3), dtype=dtype)
+            masks = rng.choice(np.array([0, 255], np.uint8), size=stack.shape[:3])
+            valid = masks[..., None] != 0
+            sums = np.sum(stack, axis=0, where=valid)
+            expected = np.rint(sums / np.maximum(valid.sum(axis=0), 1)).astype(dtype)
+            actual = kernel(tuple(stack), masks, 3., 3., 0)
+            np.testing.assert_array_equal(actual, expected, strict=True)
+
+    def test_short_window_auto_prefers_zero_pass_cpu(self) -> None:
+        ops = sigma_clip_chunk_ops
+        module = self._compiled_module()
+        # Independent even counts test 0.5 -> 0 and 2.5 -> 2, including a shortened edge.
+        frames = np.repeat(np.array([[1, 2], [0, 3], [0, 9], [1, 9]], np.uint16)
+                           [:, None, :, None], 3, axis=3)
+        masks = np.full(frames.shape[:3], 255, np.uint8)
+        masks[2:, :, 1] = 0
+        with (
+            mock.patch.object(ops, "_fallback_preference", return_value="auto"),
+            mock.patch.object(module, "sigma_clip_rgb_window", wraps=module.sigma_clip_rgb_window) as kernel,
+        ):
+            result, path = ops._run_window(frames, masks, 3., 3., 5)
+        self.assertEqual(path, "cpu_rgb_window")
+        self.assertEqual(kernel.call_args.args[-1], 0)
+        np.testing.assert_array_equal(result[0, :, 0], [0, 2])
+
+    def test_window_must_still_reject_outliers(self) -> None:
+        for n, high, low, outlier, background in (
+            (11, 3., 3., 60000, 0),
+            (5, 1.4, 3., 60000, 0),
+            (5, 3., 1.4, 0, 60000),
+        ):
+            with self.subTest(n=n, high=high, low=low):
+                frames = np.full((n, 1, 17, 3), background, np.uint16)
+                frames[0] = outlier
+                actual = sigma_clip_chunk_ops.sigma_clip_window(frames, None, high, low)
+                np.testing.assert_array_equal(actual, background)
+
+    def test_short_window_preserves_auto_without_direct_rgb(self) -> None:
+        ops = sigma_clip_chunk_ops
+        stack = np.arange(5 * 2 * 7 * 3, dtype=np.uint16).reshape(5, 2, 7, 3)
+        old = backend_registry.BackendSelection(
+            backend_registry.BackendCandidate(
+                "sigma_clip_fused_chunk", "openmp_cpu", "sigma_clip_fused_chunk"), object())
+        numpy = backend_registry.BackendSelection(None, None)
+        with (
+            mock.patch.object(ops, "_fallback_preference", return_value="auto"),
+            mock.patch.object(ops, "_select_sigma_clip_fused_chunk_backend",
+                              side_effect=lambda pref: old if pref == "cpu" else numpy) as select,
+        ):
+            for data in (stack, stack[:, :, ::-1], stack[..., 0], np.repeat(stack[..., :1], 4, axis=3)):
+                result, path = ops._run_window(data, None, 3., 3., 5)
+                self.assertEqual(select.call_args.args[0], "auto")
+                self.assertEqual(path, "numpy")
+                np.testing.assert_array_equal(result, np.rint(data.mean(axis=0)))
+
     def test_window_cuda_selection_preserves_spatial_masks(self) -> None:
         ops = sigma_clip_chunk_ops
         module = self._compiled_module()
@@ -503,8 +587,8 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
         with mock.patch.object(ops, "_fallback_preference", return_value="auto"), \
                 mock.patch.object(ops, "sigma_clip_fused_chunk_compiled_cuda",
                                   wraps=ops.sigma_clip_fused_chunk_compiled_cuda) as cuda:
-            shared = ops.sigma_clip_window(tuple(stack), masks[0])
-            per_frame = ops.sigma_clip_window(stack, masks)
+            shared = ops.sigma_clip_window(tuple(stack), masks[0], 1., 1.)
+            per_frame = ops.sigma_clip_window(stack, masks, 1., 1.)
         self.assertEqual(cuda.call_count, 2)
         np.testing.assert_array_equal(shared[0], 0)
         np.testing.assert_array_equal(per_frame[0], 15)
@@ -528,7 +612,7 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
             mock.patch.object(ops, "debug_enabled", return_value=True),
             mock.patch.object(ops, "_debug_log") as log,
         ):
-            result = ops.sigma_clip_window(frames)
+            result = ops.sigma_clip_window(frames, rej_high=1.)
         np.testing.assert_array_equal(result, 17)
         log.assert_called_with("sigma_clip_window: backend=numpy")
 

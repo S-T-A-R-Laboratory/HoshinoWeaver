@@ -1,6 +1,8 @@
 #include "sigma_clip_chunk_ops.h"
 
 #include "common/cpu_compat.h"
+#include "common/rgb_window.h"
+#include "ops/cpu/fgp/window_mean.h"
 
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
@@ -498,55 +500,34 @@ void run_fused_chunk(const T* stack, ssize_t n_frames, ssize_t plane_size, doubl
 }
 
 template <typename T>
-py::array_t<T>
-sigma_clip_rgb_window(const std::vector<py::array_t<T, py::array::c_style>>& frames,
-                      const std::optional<py::array_t<uint8_t, py::array::c_style>>& masks,
-                      double rej_high, double rej_low, int max_iter) {
-    if (frames.empty() || frames.size() > std::numeric_limits<int>::max())
-        throw std::invalid_argument("sigma_clip_rgb_window: invalid frame count");
-    const auto& first = frames.front();
-    if (first.ndim() != 3 || first.shape(2) != 3 || first.size() <= 0 ||
-        first.size() > std::numeric_limits<int>::max())
-        throw std::invalid_argument("sigma_clip_rgb_window: expected nonempty (H,W,3) frames");
-    const ssize_t height = first.shape(0), width = first.shape(1), plane_size = first.size();
-    const auto n_frames = static_cast<ssize_t>(frames.size());
-    std::vector<const T*> data;
-    data.reserve(frames.size());
-    for (const auto& frame : frames) {
-        if (frame.ndim() != 3 || frame.shape(0) != height || frame.shape(1) != width ||
-            frame.shape(2) != 3 || reinterpret_cast<uintptr_t>(frame.data()) % alignof(T) != 0)
-            throw std::invalid_argument("sigma_clip_rgb_window: expected matching aligned frames");
-        data.push_back(frame.data());
-    }
-    const uint8_t* mask = nullptr;
-    ssize_t stride = 0;
-    if (masks) {
-        if (masks->ndim() == 3 && masks->shape(0) == n_frames && masks->shape(1) == height &&
-            masks->shape(2) == width)
-            stride = height * width;
-        else if (masks->ndim() != 2 || masks->shape(0) != height || masks->shape(1) != width)
-            throw std::invalid_argument("sigma_clip_rgb_window: expected (H,W) or (N,H,W) masks");
-        mask = masks->data();
-    }
-    py::array_t<T> result({height, width, ssize_t{3}});
-    auto* out = result.mutable_data();
-    const auto read = [&](ssize_t f, ssize_t offset) {
-        return std::pair{data[f] + offset, mask ? mask + f * stride + offset / 3 : nullptr};
-    };
-    const auto write = [out](ssize_t i, const ClipStats& stats) {
-        // Match FastGaussianParam.rounded_mean, including empty pixels and ties to even.
-        out[i] = stats.count ? static_cast<T>(std::nearbyint(stats.sum / stats.count)) : T{0};
-    };
-    {
-        py::gil_scoped_release release;
-        if (mask)
-            sigma_clip_fused_rgb_tiles<T, ClipMask::Pixel, false>(n_frames, plane_size, rej_high,
-                                                                  rej_low, max_iter, read, write);
-        else
-            sigma_clip_fused_rgb_tiles<T, ClipMask::None, false>(n_frames, plane_size, rej_high,
-                                                                 rej_low, max_iter, read, write);
-    }
-    return result;
+py::array_t<T> sigma_clip_rgb_window(const hnw::RgbFrames<T>& frames,
+                                     const hnw::SpatialMasks& masks, double rej_high,
+                                     double rej_low, int max_iter) {
+    return hnw::reduce_rgb_window(
+        frames, masks,
+        [=](const auto& data, const uint8_t* mask, ssize_t stride, ssize_t plane_size, T* out) {
+            const auto n_frames = static_cast<ssize_t>(data.size());
+            // The wrapper sets zero passes when the first rejection is impossible.
+            // Even 65535 full-scale uint16 samples fit in a uint32 sum.
+            if (max_iter == 0 && n_frames <= UINT16_MAX) {
+                hnw::cpu::rgb_mean(data, mask, stride, plane_size / 3, out);
+                return;
+            }
+            const auto read = [&](ssize_t f, ssize_t offset) {
+                return std::pair{data[f] + offset, mask ? mask + f * stride + offset / 3 : nullptr};
+            };
+            const auto write = [out](ssize_t i, const ClipStats& stats) {
+                // Match FastGaussianParam.rounded_mean, including empty pixels and ties to even.
+                out[i] =
+                    stats.count ? static_cast<T>(std::nearbyint(stats.sum / stats.count)) : T{0};
+            };
+            if (mask)
+                sigma_clip_fused_rgb_tiles<T, ClipMask::Pixel, false>(
+                    n_frames, plane_size, rej_high, rej_low, max_iter, read, write);
+            else
+                sigma_clip_fused_rgb_tiles<T, ClipMask::None, false>(
+                    n_frames, plane_size, rej_high, rej_low, max_iter, read, write);
+        });
 }
 
 py::tuple sigma_clip_fused_chunk_dispatch(const py::array& stack, double rej_high, double rej_low,

@@ -211,7 +211,8 @@ DEFAULT_CASES = [
     "sigma_clip_fused_chunk_skip_zero_rgb_compiled",
 ]
 GROUND_MEDIAN_CASES = ("median5_ground", "median5_ground_stacked")
-GROUND_SIGMA_CASES = ("sigma_clip_ground", "sigma_clip_ground_stacked")
+GROUND_SIGMA_CASES = ("sigma_clip_ground", "sigma_clip_ground_stacked", "sigma_clip_ground_tight")
+TIGHT_WINDOW_SIGMA = 1.4
 CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES,
               "sigma_clip_window_rgb_compiled", *GROUND_SIGMA_CASES]
 SUITE_ID = "cpu.kernels"
@@ -1710,15 +1711,16 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             sigma_backends.append(backend)
             return mean.reshape(frames[0].shape).astype(frames[0].dtype)
 
-        def bench_ground():
+        def bench_ground(high: float, low: float):
             result, backend = sigma_clip_chunk_ops._run_window(
-                frames, shared, args.sigma_rej_high, args.sigma_rej_low, 5,
+                frames, shared, high, low, 5,
             )
             sigma_backends.append(backend)
             return result
 
         registry["sigma_clip_ground_stacked"] = bench_ground_stacked
-        registry["sigma_clip_ground"] = bench_ground
+        registry["sigma_clip_ground"] = lambda: bench_ground(args.sigma_rej_high, args.sigma_rej_low)
+        registry["sigma_clip_ground_tight"] = lambda: bench_ground(TIGHT_WINDOW_SIGMA, TIGHT_WINDOW_SIGMA)
 
     executed_isa = None
     if requested_cases and "median5_rgb_u16" in requested_cases:
@@ -1754,6 +1756,9 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         if sigma_backends and not cases[case_name].get("skipped"):
             measured = sigma_backends[-args.repeat:]
             cases[case_name]["backend_samples"] = measured
+            tight = case_name == "sigma_clip_ground_tight"
+            cases[case_name]["rej_high"] = TIGHT_WINDOW_SIGMA if tight else args.sigma_rej_high
+            cases[case_name]["rej_low"] = TIGHT_WINDOW_SIGMA if tight else args.sigma_rej_low
             custom_backends[case_name] = ", ".join(sorted(set(measured)))
     if executed_isa is not None:
         cases["median5_rgb_u16"]["isa"] = executed_isa

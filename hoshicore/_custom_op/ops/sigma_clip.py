@@ -530,13 +530,26 @@ def _run_window(
             masks = masks != 0
         masks = np.ascontiguousarray(masks).view(np.uint8)
 
+    # With sample standard deviation, |x - mean| / s <= (k - 1) / sqrt(k).
+    # Masks can only reduce k. For k <= 10 the bound is strictly below 3,
+    # so the initial statistics already give the final rounded mean.
+    no_rejection = n <= 10 and rej_high >= 3.0 and rej_low >= 3.0
+    if no_rejection:
+        max_iter = 0
+
     channels = shape[2] if len(shape) == 3 else 1
-    selection = _select_sigma_clip_fused_chunk_backend(_fallback_preference())
-    if selection.backend == "openmp_cpu" and channels == 3:
+    direct_rgb = channels == 3 and all(f.flags.c_contiguous and f.flags.aligned for f in frames)
+    preference = _fallback_preference()
+    prefer_cpu = no_rejection and direct_rgb and preference == "auto"
+    selection = _select_sigma_clip_fused_chunk_backend("cpu" if prefer_cpu else preference)
+    if selection.backend == "openmp_cpu" and direct_rgb:
         kernel = getattr(selection.module, "sigma_clip_rgb_window", None)
-        if kernel is not None and all(f.flags.c_contiguous and f.flags.aligned for f in frames):
+        if kernel is not None:
             _apply_compiled_threads("sigma_clip_fused_chunk", frames[0])
             return kernel(tuple(frames), masks, rej_high, rej_low, max_iter), "cpu_rgb_window"
+    if prefer_cpu:
+        # An older extension may only support the stacked CPU and CUDA kernels.
+        selection = _select_sigma_clip_fused_chunk_backend(preference)
 
     stack = np.asarray(frames).reshape(n, -1)
     # A shared mask only affects the final image. No per-frame expansion is needed.
