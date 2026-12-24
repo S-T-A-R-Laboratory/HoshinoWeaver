@@ -44,6 +44,7 @@ from hoshicore._custom_op.ops.remap import camera_model_remap
 from hoshicore._custom_op.ops.sigma_clip import (
     sigma_clip_iterative_chunk,
     sigma_clip_fused_chunk,
+    select_masked_mean_window,
     sigma_clip_window,
 )
 from hoshicore._custom_op.ops.star_shrink import (
@@ -83,6 +84,7 @@ __all__ = [
     "noise_equalization_params",
     "noise_fill_local_mean",
     "sigma_clip_fused_chunk",
+    "select_masked_mean_window",
     "sigma_clip_window",
     "sigma_clip_fused_masked_merge",
     "sigma_clip_fused_merge",

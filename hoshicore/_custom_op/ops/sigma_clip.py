@@ -495,6 +495,23 @@ def _run_fused_chunk(
     return _fused_output(output, mean_only), backend
 
 
+def select_masked_mean_window() -> Callable[[np.ndarray, np.ndarray], np.ndarray] | None:
+    """Resolve before allocating a projected RGB stack so fallback can stream."""
+    if _fallback_preference() == "numpy":
+        return None
+    selected = _resolve_backend("sigma_clip_window", "cpu", load_module=_load_compiled_module_result)
+    kernel = getattr(selected.module, "sigma_clip_rgb_window", None)
+    if not selected.native or not callable(kernel):
+        return None
+
+    def reduce(stack: np.ndarray, masks: np.ndarray) -> np.ndarray:
+        _apply_compiled_threads("sigma_clip_window", stack[0])
+        # Zero iterations select the integer mean with no clipping.
+        return kernel(tuple(stack), masks, 3., 3., 0)
+
+    return reduce
+
+
 def sigma_clip_window(
     frames: Sequence[np.ndarray] | np.ndarray,
     masks: np.ndarray | None = None,

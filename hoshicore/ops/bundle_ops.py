@@ -10,7 +10,8 @@ import cv2
 import numpy as np
 from loguru import logger
 
-from .._custom_op import masked_median, masked_median_frames, rolling_mean_update, sigma_clip_window
+from .._custom_op import (masked_median, masked_median_frames, rolling_mean_update,
+                          select_masked_mean_window, sigma_clip_window)
 from ..component.data_container import DTYPE_UPSCALE_MAP, FloatImage
 from ..component.merger import MaxMerger, MeanMerger
 from ..component.norma.bundle import (BAAlignmentPlan, BundleAdjustmentError,
@@ -115,6 +116,10 @@ def _append_validity_channel(image: np.ndarray, validity: np.ndarray | None) -> 
     return np.concatenate((image, validity[..., None]), axis=-1)
 
 
+# Bound temporary stack storage even when a much larger window is configured.
+_MAX_STACKED_MEAN_FRAMES = 9
+
+
 def _mean_bundle_window(
     camera: Any,
     spec: BundleWindowSpec,
@@ -125,6 +130,16 @@ def _mean_bundle_window(
 ) -> np.ndarray:
     """Remap one window and merge only fully supported samples."""
     center = images[spec.center_index]
+    if (camera is not None and 0 < len(spec.sources) <= _MAX_STACKED_MEAN_FRAMES
+            and _can_pack_rgb(center) and center.dtype in (np.uint8, np.uint16)
+            and all(images[src.index].shape == center.shape and images[src.index].dtype == center.dtype
+                    for src in spec.sources)):
+        reduce_mean = select_masked_mean_window()
+        if reduce_mean is not None:
+            stack, masks = _collect_bundle_window_stack(
+                camera, spec, images, output_size, map_scale, participation_mask)
+            return reduce_mean(stack, masks)
+
     merger = MeanMerger()
 
     for sample, valid in _iter_bundle_window_samples(
@@ -1036,7 +1051,9 @@ class BundleWindowMeanStackOp(_BundleWindowStackOp):
         _ = n_frames
         window_size = int(configs.get("window_size", 5))
         source_bytes = max(1, int(dtype_bytes or 2))
-        work_multiplier = 3 + 16 / source_bytes
+        # A short window can also occur at the edge of a longer sequence.
+        stacked = min(window_size, _MAX_STACKED_MEAN_FRAMES) * (1 + 1 / (3 * source_bytes))
+        work_multiplier = 3 + max(16 / source_bytes, stacked)
         return (int((window_size + work_multiplier) * frame_bytes), 0)
 
 

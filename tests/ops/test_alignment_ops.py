@@ -811,6 +811,49 @@ def test_bundle_window_mean_resource_estimate_scales_with_window_only():
     assert wider_window[0] > small[0]
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+@pytest.mark.parametrize("n", [1, 3, 9, 11])
+@pytest.mark.parametrize("masked", [False, True])
+def test_sky_mean_bounded_stack_matches_streaming(monkeypatch, dtype, n, masked):
+    from hoshicore._custom_op import _dispatch
+
+    camera = _PartialCoverageCamera()
+    spec = build_bundle_window_schedule(
+        _plan(camera, tuple(_frame(i) for i in range(n))), n).windows[n // 2]
+    rng = np.random.default_rng(819)
+    images = {i: rng.integers(0, np.iinfo(dtype).max + 1, (8, 12, 3), dtype=dtype)
+              for i in range(n)}
+    images[n // 2][0] = 0
+    mask = rng.random((8, 12)) > .3 if masked else None
+    args = camera, spec, images, (12, 8), .5, mask
+    collect = Mock(wraps=bundle_ops._collect_bundle_window_stack)
+    monkeypatch.setattr(bundle_ops, "_collect_bundle_window_stack", collect)
+    monkeypatch.setattr(_dispatch, "_backend_preference_override", "numpy")
+    expected = bundle_ops._mean_bundle_window(*args)
+    collect.assert_not_called()
+    monkeypatch.setattr(_dispatch, "_backend_preference_override", "cpu")
+    native = bundle_ops.select_masked_mean_window() is not None
+    actual = bundle_ops._mean_bundle_window(*args)
+    assert collect.call_count == int(native and n <= 9)
+    np.testing.assert_array_equal(actual, expected, strict=True)
+    np.testing.assert_array_equal(actual[0, 0], 0)
+    if masked:
+        np.testing.assert_array_equal(actual[~mask], 0)
+
+
+def test_sky_mean_missing_native_streams_without_stacking(monkeypatch):
+    from hoshicore._custom_op.ops import sigma_clip
+
+    camera = _WindowCamera()
+    spec = build_bundle_window_schedule(_plan(camera, (_frame(0), _frame(1))), 3).windows[0]
+    images = {i: np.full((8, 12, 3), [i, i + 1, i + 2], np.uint16) for i in range(2)}
+    monkeypatch.setattr(sigma_clip, "_fallback_preference", lambda: "auto")
+    monkeypatch.setattr(sigma_clip, "_load_compiled_module_result", lambda: (object(), None))
+    monkeypatch.setattr(bundle_ops, "_collect_bundle_window_stack", Mock(side_effect=AssertionError))
+    result = bundle_ops._mean_bundle_window(camera, spec, images, (12, 8), .5)
+    np.testing.assert_array_equal(result[0, 0], [0, 2, 2])
+
+
 def test_bundle_window_mean_coverage_channel_uses_real_camera_remap():
     camera = CameraModel(
         Intrinsics(20.0, 36.0, 24.0, 12, 8), Distortion())
