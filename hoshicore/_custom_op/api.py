@@ -19,6 +19,7 @@ from hoshicore._custom_op.ops.detection import (
 )
 from hoshicore._custom_op.ops.fgp import (
     fgp_accumulate,
+    rolling_mean_update,
     fgp_masked_mean_merge,
     huber_weighted_chunk,
     huber_weighted_accumulate,
@@ -67,6 +68,7 @@ __all__ = [
     "asterism_tokens",
     "extract_point_features",
     "fgp_accumulate",
+    "rolling_mean_update",
     "fgp_masked_mean_merge",
     "get_backend_preference",
     "huber_weighted_chunk",

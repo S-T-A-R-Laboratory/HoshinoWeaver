@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 from loguru import logger
 
-from .._custom_op import masked_median, masked_median_frames, sigma_clip_window
+from .._custom_op import masked_median, masked_median_frames, rolling_mean_update, sigma_clip_window
 from ..component.data_container import DTYPE_UPSCALE_MAP, FloatImage
 from ..component.merger import MaxMerger, MeanMerger
 from ..component.norma.bundle import (BAAlignmentPlan, BundleAdjustmentError,
@@ -145,27 +145,20 @@ def _mean_bundle_window(
 class _RollingIdentityMean:
     """Keep one integer sum across overlapping windows in the same coordinates."""
 
-    def __init__(self, frame: np.ndarray) -> None:
-        self.total = np.zeros(frame.shape, dtype=DTYPE_UPSCALE_MAP[frame.dtype])
+    def __init__(self, frame: np.ndarray, window_size: int) -> None:
+        accumulator = DTYPE_UPSCALE_MAP[frame.dtype]
+        if window_size * int(np.iinfo(frame.dtype).max) > np.iinfo(accumulator).max:
+            accumulator = np.uint32
+        self.total = np.zeros(frame.shape, dtype=accumulator)
         self.previous: dict[int, np.ndarray] = {}
 
     def reduce(self, spec: BundleWindowSpec, images: dict[int, np.ndarray],
                participation_mask: np.ndarray | None) -> np.ndarray:
-        for index in self.previous.keys() - images.keys():
-            self.total -= self.previous[index]
-        for index in images.keys() - self.previous.keys():
-            frame = images[index]
-            if frame.shape != self.total.shape:
-                raise ValueError("window input frames must share one image shape")
-            self.total += frame
+        removed = tuple(self.previous[i] for i in self.previous.keys() - images.keys())
+        added = tuple(images[i] for i in images.keys() - self.previous.keys())
+        result = rolling_mean_update(self.total, added, removed, len(images),
+                                     images[spec.center_index].dtype, participation_mask)
         self.previous = images
-
-        mean = self.total / len(images)
-        np.rint(mean, out=mean)
-        result = mean.astype(images[spec.center_index].dtype)
-        if participation_mask is not None:
-            mask = participation_mask[..., None] if result.ndim == 3 else participation_mask
-            np.multiply(result, mask, out=result)
         return result
 
 
@@ -1027,7 +1020,7 @@ class BundleWindowMeanStackOp(_BundleWindowStackOp):
         # The masked MeanMerger stores per-pixel counts in uint16.
         if (camera is None and frame.size and frame.dtype in (np.uint8, np.uint16)
                 and 1 < window_size <= np.iinfo(np.uint16).max):
-            return _RollingIdentityMean(frame).reduce
+            return _RollingIdentityMean(frame, window_size).reduce
         return super()._make_window_reducer(camera, frame, map_scale, configs)
 
     @staticmethod

@@ -210,6 +210,9 @@ synthetic starfield。
   用 `--cases median5_ground_stacked,median5_ground` 比较五帧地景窗口。
   两者使用相同的共享掩码，前者计入拼帧和复制掩码的时间，后者直接传入帧序列。
   输入要求同上，`--mask-density` 控制共享掩码中的有效像素比例。
+  用 `--cases mean_ground_rolling --frames 6` 测五帧地景均值。每轮在两个相邻窗口
+  之间往返，移出一帧、移入一帧并生成带掩码的结果，初始化累加器不计时。
+  分别用 `HNW_CUSTOM_OPS_FALLBACK=numpy` 和带新扩展的 `cpu` 对照。
   `sigma_clip_window_rgb_compiled` 对窗口中央的 `--chunk-rows` 行执行带掩码
   的 CPU Sigma Clip，三个通道共享空间掩码，保留有效的黑色像素。
   设置 `HNW_CUSTOM_OPS_FALLBACK=cpu` 后，用

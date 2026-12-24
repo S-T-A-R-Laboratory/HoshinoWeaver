@@ -146,6 +146,7 @@ _CANDIDATES: tuple[BackendCandidate, ...] = (
     ),
     BackendCandidate("calibration_subtract", "openmp_cpu", "calibration_subtract"),
     BackendCandidate("calibration_divide", "openmp_cpu", "calibration_divide"),
+    BackendCandidate("rolling_mean_update", "openmp_cpu", "rolling_mean_update"),
     BackendCandidate("fgp_accumulate", "openmp_cpu", "fgp_accumulate"),
     BackendCandidate("fgp_masked_mean_merge", "openmp_cpu", "fgp_masked_mean_merge"),
     # Public primitive and fused-mask benchmark baseline; the production

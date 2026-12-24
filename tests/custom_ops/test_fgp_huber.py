@@ -23,6 +23,75 @@ from tests.custom_ops._base import CustomOpsTestCase
 
 
 class TestFgpHuberCustomOps(CustomOpsTestCase):
+    def test_rolling_mean_updates_unmasked_sum_and_rounds_ties(self) -> None:
+        for dtype, accumulator in ((np.uint8, np.uint16), (np.uint16, np.uint32)):
+            for preference in ("numpy", "cpu"):
+                total = np.zeros((1, 2, 3), accumulator)
+                frames = tuple(np.array([[[i, i+1, i+2], [np.iinfo(dtype).max]*3]], dtype)
+                               for i in range(4))
+                with mock.patch.object(fgp_ops, "_fallback_preference", return_value=preference):
+                    out = fgp_ops.rolling_mean_update(
+                        total, frames[:2], (), 2, dtype, np.array([[255, 0]], np.uint8))
+                    np.testing.assert_array_equal(out, [[[0, 2, 2], [0, 0, 0]]])
+                    for added, removed, current in (
+                        (frames[2:], (), frames),
+                        ((), frames[:1], frames[1:]),
+                        (frames[:1], frames[1:3], (frames[0], frames[3])),
+                        ((), (), (frames[0], frames[3])),
+                    ):
+                        out = fgp_ops.rolling_mean_update(total, added, removed, len(current), dtype, None)
+                        np.testing.assert_array_equal(total, np.sum(current, axis=0))
+                        np.testing.assert_array_equal(out, np.rint(np.mean(current, axis=0)).astype(dtype),
+                                                      strict=True)
+
+    def test_rolling_mean_parallel_update_preserves_unmasked_sum(self) -> None:
+        module, error = fgp_ops._load_compiled_module_result()
+        if module is None:
+            self.skipTest(error or "compiled custom ops unavailable")
+        rng = np.random.default_rng(453)
+        for dtype, accumulator in ((np.uint8, np.uint16), (np.uint16, np.uint32)):
+            stack = rng.integers(0, np.iinfo(dtype).max + 1, (5, 130, 131, 3), dtype=dtype)
+            mask = rng.integers(0, 2, stack.shape[1:3], dtype=np.uint8)
+            total = stack[:-1].sum(axis=0, dtype=accumulator)
+            result = module.rolling_mean_update(total, (stack[-1],), (stack[0],), 4, mask)
+            expected = np.rint(stack[1:].mean(axis=0)).astype(dtype)
+            expected[mask == 0] = 0
+            np.testing.assert_array_equal(result, expected, strict=True)
+            np.testing.assert_array_equal(total, stack[1:].sum(axis=0))
+
+    def test_rolling_mean_validates_before_mutation(self) -> None:
+        module, error = fgp_ops._load_compiled_module_result()
+        if module is None:
+            self.skipTest(error or "compiled custom ops unavailable")
+        total = np.full((1, 3, 3), 123, np.uint16)
+        frame = np.ones_like(total, np.uint8)
+        alias = total.view(np.uint8).reshape(-1)[:frame.size].reshape(frame.shape)
+        for bad in (alias, frame[:, :1]):
+            with self.assertRaises(ValueError):
+                module.rolling_mean_update(total, (bad,), (frame,), 1, None)
+        with self.assertRaises(ValueError):
+            module.rolling_mean_update(total, (frame,), (), 258, None)
+        total.flags.writeable = False
+        with self.assertRaises(ValueError):
+            module.rolling_mean_update(total, (frame,), (), 2, None)
+        np.testing.assert_array_equal(total, 123)
+
+    def test_rolling_mean_fallback_and_error_propagation(self) -> None:
+        frame = np.arange(18, dtype=np.uint16).reshape(2, 3, 3)
+        with mock.patch.object(fgp_ops, "_fallback_preference", return_value="cpu"):
+            for data in (frame, frame[:, ::-1], frame[..., 0]):
+                total = np.zeros_like(data, np.uint32)
+                with mock.patch.object(fgp_ops, "_load_compiled_module_result", return_value=(object(), None)):
+                    out = fgp_ops.rolling_mean_update(total, (data,), (), 1, frame.dtype, None)
+                np.testing.assert_array_equal(out, data, strict=True)
+            module = mock.Mock()
+            module.rolling_mean_update = mock.Mock(side_effect=RuntimeError("failed"))
+            total = np.zeros_like(frame, np.uint32)
+            with mock.patch.object(fgp_ops, "_load_compiled_module_result", return_value=(module, None)):
+                with self.assertRaisesRegex(RuntimeError, "failed"):
+                    fgp_ops.rolling_mean_update(total, (frame,), (), 1, frame.dtype, None)
+            np.testing.assert_array_equal(total, 0)
+
     def test_fgp_accumulate_matches_python_unweighted(self) -> None:
         base = FastGaussianParam(
             np.array([[1, 5], [3, 4]], dtype=np.uint16),

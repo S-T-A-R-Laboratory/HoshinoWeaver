@@ -58,7 +58,7 @@ import hoshicore._custom_op.ops.noise as noise_ops
 import hoshicore._custom_op.ops.sigma_clip as sigma_clip_chunk_ops
 import hoshicore._custom_op.ops.star_shrink as star_shrink_ops
 import hoshicore._custom_op.ops.wavelet as wavelet_ops
-from hoshicore.component.data_container import DTYPE_MAX_VALUE
+from hoshicore.component.data_container import DTYPE_MAX_VALUE, DTYPE_UPSCALE_MAP
 from hoshicore.component.norma.geometry_view import to_gray_f64
 
 
@@ -213,7 +213,7 @@ DEFAULT_CASES = [
 GROUND_MEDIAN_CASES = ("median5_ground", "median5_ground_stacked")
 GROUND_SIGMA_CASES = ("sigma_clip_ground", "sigma_clip_ground_stacked", "sigma_clip_ground_tight")
 TIGHT_WINDOW_SIGMA = 1.4
-CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES,
+CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES, "mean_ground_rolling",
               "sigma_clip_window_rgb_compiled", *GROUND_SIGMA_CASES]
 SUITE_ID = "cpu.kernels"
 
@@ -1686,10 +1686,32 @@ def run(args: argparse.Namespace) -> dict[str, object]:
                 or frames[0].ndim != 3 or frames[0].shape[2] != 3):
             raise ValueError("median5 benchmarks require five uint16 RGB frames")
     ground_sigma = any(case in GROUND_SIGMA_CASES for case in requested_cases or ())
-    if ground_median or ground_sigma:
+    ground_mean = requested_cases and "mean_ground_rolling" in requested_cases
+    if ground_median or ground_sigma or ground_mean:
         shared = np.random.default_rng(args.seed).random(
             frames[0].shape[:2], dtype=np.float32
         ) < args.mask_density
+    if ground_mean:
+        if (len(frames) < 3 or dtype not in (np.uint8, np.uint16)
+                or frames[0].ndim != 3 or frames[0].shape[2] != 3):
+            raise ValueError("mean_ground_rolling requires at least three uint8/uint16 RGB frames")
+        # Alternate adjacent windows of N-1 frames. Exclude initial accumulation.
+        accumulator = DTYPE_UPSCALE_MAP[dtype]
+        if (len(frames) - 1) * int(np.iinfo(dtype).max) > np.iinfo(accumulator).max:
+            accumulator = np.uint32
+        total = np.zeros(frames[0].shape, accumulator)
+        for frame in frames[:-1]:
+            total += frame
+        incoming, outgoing = frames[-1], frames[0]
+
+        def bench_rolling():
+            nonlocal incoming, outgoing
+            result = fgp_ops.rolling_mean_update(
+                total, (incoming,), (outgoing,), len(frames) - 1, dtype, shared)
+            incoming, outgoing = outgoing, incoming
+            return result
+
+        registry["mean_ground_rolling"] = bench_rolling
     if ground_median:
         registry["median5_ground"] = lambda: median_ops.masked_median_frames(frames, shared)
         registry["median5_ground_stacked"] = lambda: median_ops.masked_median(

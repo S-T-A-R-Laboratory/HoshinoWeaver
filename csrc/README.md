@@ -48,7 +48,7 @@ csrc/
   pybind11 模块入口，注册独立 `_metal` extension 内的算子
 - `ops/<backend>/<family>/`
   第二级是**算法族，不是单个算子**。一个族常注册多个 logical op，因为它们共用
-  kernel、参数结构或内部头；例如 `cpu/fgp/` 有 5 个，三个后端的 `star_shrink/`
+  kernel、参数结构或内部头；例如 `cpu/fgp/` 同时提供累加与滚动均值，三个后端的 `star_shrink/`
   各有 3 个。拆散会把共享头往上提一层，反而藏起耦合关系。
 - `ops/cpu/<family>/`
   compiled CPU 实现与绑定；OpenMP 是可选并行能力
@@ -313,7 +313,7 @@ Python 先选择 CPU、GPU 或参考实现。各内核通过函数内的局部�
 导入扩展时无需调用它。Python 的 `build_info()` 按当前策略生成 `<kernel>_isa`
 字段，也兼容旧扩展的同名字符串属性。
 
-### 校准减法、滑窗中位数和 Sigma Clip 的数值约定
+### 校准减法、滑窗均值、中位数和 Sigma Clip 的数值约定
 
 校准减法先由 Python 对齐输入位深。同形状的 uint8、uint16、uint32 在 CPU
 上逐元素计算 `max(frame - reference, 0)`，保持对齐后的类型。只在被减数
@@ -362,6 +362,11 @@ uint8/uint16 RGB 在选中 CPU 时直接按帧读取，分块检查空间掩码�
 因此仅在上述保守范围内将内核迭代数设为零。偶数样本仍按最近偶数舍入。
 `auto` 优先使用可直接读帧的 CPU RGB 窗口内核。布局不符或旧扩展缺少该入口时沿用
 原后端选择。显式 CPU、NumPy 偏好和普通分块的策略不变。
+
+CPU 零轮裁剪和地景滚动均值共用整数商余数舍入，余数恰为除数的一半时取偶数。
+`rolling_mean_update` 只更新进出窗口的帧，累加器保留所有像素的和，掩码仅作用于
+新输出。原生入口在原地更新之前校验数组，调用失败时不重复累加。灰度、非连续帧、
+缺少原生入口或指定 NumPy 时使用原有数组运算。
 
 设置 `HNW_CUSTOM_OPS_DEBUG=1` 可查看每个 Sigma Clip 窗口实际完成计算的路径，
 包括加速器回退后的 CPU 分块或 NumPy 路径。预检阶段无法确定运行时布局和回退，

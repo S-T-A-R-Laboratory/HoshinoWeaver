@@ -31,6 +31,51 @@ def _compiled_backend_available(logical_op: str, preference: str) -> tuple[bool,
     )
 
 
+def rolling_mean_update(
+    total: np.ndarray,
+    added: tuple[np.ndarray, ...],
+    removed: tuple[np.ndarray, ...],
+    count: int,
+    dtype: np.dtype,
+    mask: np.ndarray | None,
+) -> np.ndarray:
+    """Update an unmasked integer sum in place and return a new masked mean."""
+    frames = added + removed
+    if any(frame.shape != total.shape for frame in frames):
+        raise ValueError("window input frames must share one image shape")
+    if any(frame.dtype != dtype for frame in frames):
+        raise ValueError("window input frames must share one array dtype")
+    if count < max(1, len(added)) or count > np.iinfo(total.dtype).max // np.iinfo(dtype).max:
+        raise ValueError("rolling_mean_update: invalid count for accumulator")
+    if mask is not None:
+        if mask.shape != total.shape[:2]:
+            raise ValueError("rolling_mean_update: expected (H,W) mask")
+        if mask.dtype != np.bool_:
+            mask = mask != 0
+    if (total.ndim == 3 and total.shape[2] == 3 and total.size
+            and total.flags.c_contiguous and total.flags.aligned
+            and ((dtype == np.uint8 and total.dtype == np.uint16)
+                 or (dtype == np.uint16 and total.dtype == np.uint32))
+            and all(f.flags.c_contiguous and f.flags.aligned for f in frames)):
+        selected = _resolve_backend("rolling_mean_update", _fallback_preference(),
+                                    load_module=_load_compiled_module_result)
+        if selected.native:
+            _apply_compiled_threads("rolling_mean_update", total)
+            valid = None if mask is None else np.ascontiguousarray(mask).view(np.uint8)
+            return selected.module.rolling_mean_update(total, added, removed, count, valid)
+
+    for frame in removed:
+        total -= frame
+    for frame in added:
+        total += frame
+    mean = total / count
+    np.rint(mean, out=mean)
+    result = mean.astype(dtype)
+    if mask is not None:
+        result *= mask[..., None] if result.ndim == 3 else mask
+    return result
+
+
 def _validate_target(base: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     sum_mu = np.asarray(base.sum_mu)
     square_sum = np.asarray(base.square_sum)

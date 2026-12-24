@@ -617,6 +617,15 @@ async def test_ground_mean_reuses_overlapping_integer_windows(monkeypatch, dtype
         np.testing.assert_array_equal(window.image, expected)
 
 
+def test_ground_mean_large_uint8_window_does_not_wrap():
+    frame = np.full((1, 1, 3), 255, np.uint8)
+    op = BundleWindowMeanStackOp("window_mean")
+    reducer = op._make_window_reducer(None, frame, 1., {"window_size": 259})
+    images = dict.fromkeys(range(259), frame)
+    result = reducer(SimpleNamespace(center_index=129), images, participation_mask=None)
+    np.testing.assert_array_equal(result, frame, strict=True)
+
+
 def test_bundle_window_identity_path_does_not_remap(monkeypatch):
     op = BundleWindowMeanStackOp("window_mean")
     op.length = 3
