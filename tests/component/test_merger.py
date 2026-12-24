@@ -13,6 +13,50 @@ from hoshicore.component.merger import (
 
 
 class TestMaxMerger:
+    @pytest.mark.parametrize("readonly", [False, True])
+    @pytest.mark.parametrize("weight", [None, np.float32(1)])
+    def test_max_owns_first_frame(self, readonly, weight):
+        frame = np.arange(60, dtype=np.uint16).reshape(4, 5, 3)[:, ::-1]
+        before = frame.copy()
+        frame.flags.writeable = not readonly
+        merger = MaxMerger(int_weight=True)
+        merger.merge(frame, weight)
+        merger.merge(np.full_like(frame, 99), weight)
+        np.testing.assert_array_equal(frame, before)
+        assert not np.shares_memory(merger.result, frame)
+        np.testing.assert_array_equal(merger.result, 99 if weight is None else 99 * 65537)
+
+    @pytest.mark.parametrize("dtype,wide,scale", [(np.uint8, np.uint16, 257),
+                                                  (np.uint16, np.uint32, 65537)])
+    @pytest.mark.parametrize("read_midway", [False, True])
+    def test_unit_runs_mixed_with_fades_and_masks(self, dtype, wide, scale, read_midway):
+        rng = np.random.default_rng(11)
+        merger = MaxMerger(int_weight=True)
+        expected = np.zeros((4, 5, 3), wide)
+        weights = [.25, 1., 1., .5, 1., 1., np.full((4, 5, 1), .75), 1.]
+        for i, weight in enumerate(weights):
+            frame = rng.integers(0, np.iinfo(dtype).max + 1, expected.shape, dtype=dtype)
+            mask = rng.random((4, 5)) > .5 if i == 5 else None
+            merger.merge(frame, weight, spatial_mask=mask)
+            value = frame.astype(wide)
+            if mask is not None:
+                value *= mask[..., None]
+            coef = ((weight * scale).astype(wide) if isinstance(weight, np.ndarray)
+                    else round(weight * scale))
+            np.maximum(expected, value * coef, out=expected)
+            if read_midway and i in (1, 4):
+                np.testing.assert_array_equal(merger.result, expected, strict=True)
+        np.testing.assert_array_equal(merger.merged_image, expected, strict=True)
+
+    def test_clear_discards_deferred_frames_and_source_depth(self):
+        merger = MaxMerger(int_weight=True)
+        merger.merge(np.full((2, 2), 255, np.uint8), 1.)
+        merger.clear()
+        assert merger.result is None
+        merger.merge(np.array([[0, 65535]], np.uint16), 1.)
+        np.testing.assert_array_equal(merger.merged_image,
+                                      np.array([[0, 4294967295]], np.uint32), strict=True)
+
     def test_max_of_frames(self):
         frames = [
             np.array([[[10, 20, 30]]], dtype=np.uint8),

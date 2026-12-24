@@ -22,7 +22,7 @@ from hoshicore.ops.bundle_ops import BundleReferenceRemapOp
 from hoshicore.ops.sigma_clip_ops import (
     HuberMeanIteratorOp, SigmaClipFusedChunkOp, MedianReduceOp,
 )
-from hoshicore.ops.trailstacker import MeanStackerOp
+from hoshicore.ops.trailstacker import MeanStackerOp, TrailStackerOp
 
 
 @pytest.fixture(params=['numpy', 'cpu', 'auto'])
@@ -59,6 +59,15 @@ def _drive(monkeypatch, op, frames, configs, *, method='_async_execute', **strea
     monkeypatch.setattr(op, '_broadcast_outputs', broadcast)
     asyncio.run(getattr(op, method)(configs))
     return outputs
+
+
+def test_trail_max_keeps_shared_frame_after_missing_input(monkeypatch, backend):
+    first = np.full((2, 3, 3), 5, np.uint16)
+    bright = np.full_like(first, 71)
+    outputs = _drive(monkeypatch, TrailStackerOp("max"), [None, first, bright],
+                     {"int_weight": False})
+    np.testing.assert_array_equal(first, 5)
+    np.testing.assert_array_equal(outputs[0]["result"], bright, strict=True)
 
 
 def _samples():

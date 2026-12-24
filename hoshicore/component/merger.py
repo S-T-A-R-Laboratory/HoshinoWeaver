@@ -146,6 +146,49 @@ class BaseMerger(metaclass=ABCMeta):
 
 
 class MaxMerger(BaseMerger):
+    """Reduce unit-weight runs at source depth and widen once on consumption."""
+
+    def merge(self, new_img: np.ndarray, weight=None, spatial_mask=None,
+              skip_zero_rgb: bool = False) -> None:
+        if (self.int_weight and spatial_mask is None and np.isscalar(weight) and weight == 1
+                and new_img.dtype in (np.uint8, np.uint16)
+                and (self._source_dtype is None or self._source_dtype == new_img.dtype)
+                and (self._result is None or self._result.dtype == DTYPE_UPSCALE_MAP[new_img.dtype])):
+            previous = self._unit_max if self._unit_max is not None else self._result
+            if self.shape_check and previous is not None:
+                assert previous.shape == new_img.shape, "MaxMerger: image shape mismatch"
+            self._source_dtype = new_img.dtype
+            if self._unit_max is None:
+                self._unit_max = new_img.copy()
+            else:
+                self._unit_max = custom_max_combine(self._unit_max, new_img)
+            return
+        # Widen before allocating the next weighted frame to bound peak memory.
+        self._flush_unit_max()
+        super().merge(new_img, weight, spatial_mask, skip_zero_rgb)
+
+    def _flush_unit_max(self) -> None:
+        if self._unit_max is None:
+            return
+        dtype = self._unit_max.dtype
+        scale = _cumscale_factor(1, exp_base=DTYPE_LEVEL[dtype])
+        wide = np.multiply(self._unit_max, scale, dtype=DTYPE_UPSCALE_MAP[dtype])
+        self._result = wide if self._result is None else custom_max_combine(self._result, wide)
+        self._unit_max = None
+
+    @property
+    def result(self) -> np.ndarray | None:
+        self._flush_unit_max()
+        return self._result
+
+    @result.setter
+    def result(self, value: np.ndarray | None) -> None:
+        self._result = value
+        self._unit_max = None
+
+    def clear(self) -> None:
+        super().clear()
+        self._source_dtype = None
 
     def _pre_process(self,
                      img: NDArray,
@@ -155,6 +198,9 @@ class MaxMerger(BaseMerger):
         if spatial_mask is not None:
             mask = spatial_mask[..., None] if img.ndim == spatial_mask.ndim + 1 else spatial_mask
             img = img * mask
+        elif weight is None and self._result is None:
+            # A sibling DAG consumer may still be reading this frame.
+            return img.copy()
         return super()._pre_process(img, weight)
 
     def _merge(self, base_img, new_img):

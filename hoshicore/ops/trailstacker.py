@@ -53,7 +53,9 @@ class TrailStackerOp(BaseOp):
     def estimate_resources(cls, configs, frame_bytes, n_frames,
                            dtype_bytes=None):
         _ = dtype_bytes
-        # Max/Min mergers hold 1 result array
+        # A widened maximum and a source-depth unit-weight run can coexist.
+        if cls.MERGER is MaxMerger and configs.get("int_weight", False):
+            return (3 * frame_bytes, 0)
         return (frame_bytes, 0)
 
     async def _async_execute(self, configs: dict[str, Any]) -> None:
@@ -144,7 +146,9 @@ class TrailStackerOp(BaseOp):
                 f"images from {total_str} images. ({failed_num} fail(s)).")
 
             # 输出结果
-            outputs: dict[str, Any] = {"result": merger.merged_image}
+            # Finalizing a run of unit weights can widen an entire image.
+            result = await self._run_cpu(lambda: merger.merged_image)
+            outputs: dict[str, Any] = {"result": result}
             if "statistics" in self.OUTPUTS:
                 merger.result.inplace_calc = False  # 输出前关闭 inplace_calc，避免下游误用导致数据被修改
                 outputs["statistics"] = merger.result
