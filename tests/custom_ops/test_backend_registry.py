@@ -191,6 +191,7 @@ class TestBackendRegistry(CustomOpsTestCase):
                 "matching_cosine_bidirectional_nearest",
                 "median_reduce_chunk",
                 "sigma_clip_fused_chunk",
+                "sigma_clip_window",
                 "star_detect_fused_pixel_components",
                 "star_mask_dog",
                 "star_shrink_dog_process",
@@ -284,6 +285,7 @@ class TestBackendRegistry(CustomOpsTestCase):
                 "plane_size": 1024,
                 "dtype_bytes": 2,
             },
+            "sigma_clip_window": {"n_frames": 5, "plane_size": 768, "dtype_bytes": 2},
             "star_detect_fused_pixel_components": {
                 "height": 64,
                 "width": 80,

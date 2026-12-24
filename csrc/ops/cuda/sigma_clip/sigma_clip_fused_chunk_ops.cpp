@@ -1,6 +1,7 @@
 #include "sigma_clip_fused_chunk_ops.h"
 
 #include "common/compat.h"
+#include "common/rgb_window.h"
 
 #include <pybind11/numpy.h>
 
@@ -20,7 +21,24 @@ void launch_sigma_clip_fused_chunk_cuda_u16(const uint16_t* stack_host, const ui
                                             int64_t plane_size, double rej_high, double rej_low,
                                             int max_iter, bool skip_zero_rgb, int64_t channels);
 
+template <typename T>
+void launch_sigma_clip_rgb_window_cuda(const T* const* frames, const uint8_t* mask, T* out,
+                                       int64_t n, int64_t plane, int64_t stride, double hi,
+                                       double lo, int it);
+
 namespace {
+
+template <typename T>
+py::array_t<T> sigma_clip_rgb_window_cuda(const hnw::RgbFrames<T>& frames,
+                                          const hnw::SpatialMasks& masks, double rej_high,
+                                          double rej_low, int max_iter) {
+    return hnw::reduce_rgb_window(
+        frames, masks,
+        [=](const auto& data, const uint8_t* mask, ssize_t stride, ssize_t plane_size, T* out) {
+            launch_sigma_clip_rgb_window_cuda(data.data(), mask, out, data.size(), plane_size,
+                                              stride, rej_high, rej_low, max_iter);
+        });
+}
 
 void validate_shape(const py::array& stack, ssize_t channels, const bool skip_zero_rgb) {
     if (stack.ndim() != 2) {
@@ -116,6 +134,12 @@ py::object sigma_clip_fused_chunk_cuda_dispatch(const py::array& stack, const do
 } // namespace
 
 void bind_sigma_clip_fused_chunk_cuda_ops(py::module_& m) {
+    m.def("sigma_clip_rgb_window_cuda", &sigma_clip_rgb_window_cuda<uint8_t>,
+          py::arg("frames").noconvert(), py::arg("masks").noconvert(), py::arg("rej_high"),
+          py::arg("rej_low"), py::arg("max_iter"));
+    m.def("sigma_clip_rgb_window_cuda", &sigma_clip_rgb_window_cuda<uint16_t>,
+          py::arg("frames").noconvert(), py::arg("masks").noconvert(), py::arg("rej_high"),
+          py::arg("rej_low"), py::arg("max_iter"));
     m.def("sigma_clip_fused_chunk_cuda", &sigma_clip_fused_chunk_cuda_dispatch<false>,
           py::arg("stack"), py::arg("rej_high"), py::arg("rej_low"), py::arg("max_iter"),
           py::arg("mask") = py::none(), py::arg("skip_zero_rgb") = false,

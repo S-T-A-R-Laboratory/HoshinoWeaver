@@ -34,36 +34,41 @@ __device__ inline bool is_zero_rgb_sample(const T* stack, const int64_t frame_of
     return true;
 }
 
-template <typename T>
+template <bool Window, typename T>
 __device__ inline bool sample_is_valid(const T* stack, const uint8_t* mask, const int64_t frame,
                                        const int64_t plane_size, const int64_t idx,
-                                       const bool skip_zero_rgb, const int64_t channels) {
+                                       const bool skip_zero_rgb, const int64_t channels,
+                                       int64_t mask_stride) {
     const int64_t frame_offset = frame * plane_size;
-    if (mask != nullptr && !mask[frame_offset + idx]) {
+    if (mask != nullptr && !mask[Window ? frame * mask_stride + idx / 3 : frame_offset + idx]) {
         return false;
     }
-    if (skip_zero_rgb && channels >= 3 && is_zero_rgb_sample(stack, frame_offset, idx, channels)) {
+    if (!Window && skip_zero_rgb && channels >= 3 &&
+        is_zero_rgb_sample(stack, frame_offset, idx, channels)) {
         return false;
     }
     return true;
 }
 
-template <typename T>
-__global__ void sigma_clip_fused_chunk_kernel(const T* stack, const uint8_t* mask, double* out,
+template <typename T, typename Out>
+__global__ void sigma_clip_fused_chunk_kernel(const T* stack, const uint8_t* mask, Out* out,
                                               double* out_sq, double* out_n, const int64_t n_frames,
                                               const int64_t plane_size, const double rej_high,
                                               const double rej_low, const int max_iter,
-                                              const bool skip_zero_rgb, const int64_t channels) {
+                                              const bool skip_zero_rgb, const int64_t channels,
+                                              int64_t mask_stride) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= plane_size) {
         return;
     }
 
+    constexpr bool window = !std::is_same_v<Out, double>;
     double total_sum = 0.0;
     double total_sq = 0.0;
     double total_n = 0.0;
     for (int64_t frame = 0; frame < n_frames; ++frame) {
-        if (!sample_is_valid(stack, mask, frame, plane_size, idx, skip_zero_rgb, channels)) {
+        if (!sample_is_valid<window>(stack, mask, frame, plane_size, idx, skip_zero_rgb, channels,
+                                     mask_stride)) {
             continue;
         }
         const double value = static_cast<double>(stack[frame * plane_size + idx]);
@@ -93,7 +98,8 @@ __global__ void sigma_clip_fused_chunk_kernel(const T* stack, const uint8_t* mas
         double rej_sq = 0.0;
         double rej_n = 0.0;
         for (int64_t frame = 0; frame < n_frames; ++frame) {
-            if (!sample_is_valid(stack, mask, frame, plane_size, idx, skip_zero_rgb, channels)) {
+            if (!sample_is_valid<window>(stack, mask, frame, plane_size, idx, skip_zero_rgb,
+                                         channels, mask_stride)) {
                 continue;
             }
             const double value = static_cast<double>(stack[frame * plane_size + idx]);
@@ -122,7 +128,7 @@ __global__ void sigma_clip_fused_chunk_kernel(const T* stack, const uint8_t* mas
     }
 
     if (out_n == nullptr) {
-        out[idx] = cur_n > 0.0 ? rint(cur_sum / cur_n) : 0.0;
+        out[idx] = static_cast<Out>(cur_n > 0.0 ? rint(cur_sum / cur_n) : 0.0);
         return;
     }
     out[idx] = cur_sum;
@@ -130,14 +136,12 @@ __global__ void sigma_clip_fused_chunk_kernel(const T* stack, const uint8_t* mas
     out_n[idx] = cur_n;
 }
 
-template <typename T>
-void launch_sigma_clip_fused_chunk_cuda_impl(const T* stack_host, const uint8_t* mask_host,
-                                             double* out_host, double* out_sq_host,
-                                             double* out_n_host, const int64_t n_frames,
-                                             const int64_t plane_size, const double rej_high,
-                                             const double rej_low, const int max_iter,
-                                             const bool skip_zero_rgb, const int64_t channels,
-                                             const char* op_name) {
+template <typename T, typename Out>
+void launch_sigma_clip_fused_chunk_cuda_impl(
+    const T* stack_host, const uint8_t* mask_host, Out* out_host, double* out_sq_host,
+    double* out_n_host, const int64_t n_frames, const int64_t plane_size, const double rej_high,
+    const double rej_low, const int max_iter, const bool skip_zero_rgb, const int64_t channels,
+    const char* op_name, const T* const* frames = nullptr, int64_t mask_stride = 0) {
     if (n_frames <= 0 || plane_size <= 0) {
         throw std::invalid_argument(
             "sigma_clip_fused_chunk_cuda: stack dimensions must be positive");
@@ -154,12 +158,13 @@ void launch_sigma_clip_fused_chunk_cuda_impl(const T* stack_host, const uint8_t*
         hnw::cuda::acquire_host_io_workspace("sigma_clip_fused_chunk_cuda cudaGetDevice");
     try {
         const size_t stack_bytes = stack_count * sizeof(T);
-        const size_t mask_bytes = stack_count * sizeof(uint8_t);
-        const size_t out_bytes = static_cast<size_t>(plane_size) * sizeof(double);
+        const size_t mask_bytes =
+            frames ? (mask_stride ? mask_stride * n_frames : plane_size / 3) : stack_count;
+        const size_t out_bytes = static_cast<size_t>(plane_size) * sizeof(Out);
         cudaStream_t stream = workspace.stream();
         void* stack_device =
             workspace.device_buffer(stack_bytes, "sigma_clip_fused_chunk_cuda cudaMalloc(stack)");
-        auto* out_device = static_cast<double*>(
+        auto* out_device = static_cast<Out*>(
             workspace.device_buffer(out_bytes, "sigma_clip_fused_chunk_cuda cudaMalloc(output)"));
         double* out_sq_device = nullptr;
         double* out_n_device = nullptr;
@@ -176,9 +181,18 @@ void launch_sigma_clip_fused_chunk_cuda_impl(const T* stack_host, const uint8_t*
                 mask_bytes, "sigma_clip_fused_chunk_cuda cudaMalloc(mask)"));
         }
 
-        hnw::cuda::throw_if_failed(
-            cudaMemcpyAsync(stack_device, stack_host, stack_bytes, cudaMemcpyHostToDevice, stream),
-            "sigma_clip_fused_chunk_cuda cudaMemcpy(stack)");
+        if (frames) {
+            for (int64_t f = 0; f < n_frames; ++f) {
+                hnw::cuda::throw_if_failed(
+                    cudaMemcpyAsync(static_cast<T*>(stack_device) + f * plane_size, frames[f],
+                                    plane_size * sizeof(T), cudaMemcpyHostToDevice, stream),
+                    "sigma_clip_rgb_window_cuda cudaMemcpy(frame)");
+            }
+        } else {
+            hnw::cuda::throw_if_failed(cudaMemcpyAsync(stack_device, stack_host, stack_bytes,
+                                                       cudaMemcpyHostToDevice, stream),
+                                       "sigma_clip_fused_chunk_cuda cudaMemcpy(stack)");
+        }
         if (mask_host != nullptr) {
             hnw::cuda::throw_if_failed(
                 cudaMemcpyAsync(mask_device, mask_host, mask_bytes, cudaMemcpyHostToDevice, stream),
@@ -190,7 +204,7 @@ void launch_sigma_clip_fused_chunk_cuda_impl(const T* stack_host, const uint8_t*
         sigma_clip_fused_chunk_kernel<T><<<blocks, THREADS_PER_BLOCK, 0, stream>>>(
             static_cast<const T*>(stack_device), mask_device, out_device, out_sq_device,
             out_n_device, n_frames, plane_size, rej_high, rej_low, max_iter, skip_zero_rgb,
-            channels);
+            channels, mask_stride);
         hnw::cuda::throw_if_failed(cudaGetLastError(), op_name);
 
         hnw::cuda::throw_if_failed(
@@ -235,3 +249,19 @@ void launch_sigma_clip_fused_chunk_cuda_u16(const uint16_t* stack_host, const ui
         stack_host, mask_host, out_host, out_sq_host, out_n_host, n_frames, plane_size, rej_high,
         rej_low, max_iter, skip_zero_rgb, channels, "sigma_clip_fused_chunk_cuda kernel launch");
 }
+
+template <typename T>
+void launch_sigma_clip_rgb_window_cuda(const T* const* frames, const uint8_t* mask, T* out,
+                                       int64_t n, int64_t plane, int64_t stride, double hi,
+                                       double lo, int it) {
+    launch_sigma_clip_fused_chunk_cuda_impl<T, T>(
+        nullptr, mask, out, nullptr, nullptr, n, plane, hi, lo, it, false, 3,
+        "sigma_clip_rgb_window_cuda kernel launch", frames, stride);
+}
+
+template void launch_sigma_clip_rgb_window_cuda<uint8_t>(const uint8_t* const*, const uint8_t*,
+                                                         uint8_t*, int64_t, int64_t, int64_t,
+                                                         double, double, int);
+template void launch_sigma_clip_rgb_window_cuda<uint16_t>(const uint16_t* const*, const uint8_t*,
+                                                          uint16_t*, int64_t, int64_t, int64_t,
+                                                          double, double, int);

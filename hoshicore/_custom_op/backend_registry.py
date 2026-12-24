@@ -268,6 +268,16 @@ _CANDIDATES: tuple[BackendCandidate, ...] = (
     ),
     BackendCandidate("sigma_clip_fused_chunk", "openmp_cpu", "sigma_clip_fused_chunk"),
     BackendCandidate(
+        "sigma_clip_window",
+        "cuda_host_io",
+        "sigma_clip_rgb_window_cuda",
+        priority=10,
+        fallback="openmp_cpu",
+        build_flag="cuda",
+        memory_model="static_estimator",
+    ),
+    BackendCandidate("sigma_clip_window", "openmp_cpu", "sigma_clip_rgb_window"),
+    BackendCandidate(
         "wavelet_dec_rec",
         "cuda_host_io",
         "wavelet_dec_rec_cuda_core",

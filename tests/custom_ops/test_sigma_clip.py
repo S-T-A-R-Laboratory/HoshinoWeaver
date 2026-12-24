@@ -560,14 +560,11 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
     def test_short_window_preserves_auto_without_direct_rgb(self) -> None:
         ops = sigma_clip_chunk_ops
         stack = np.arange(5 * 2 * 7 * 3, dtype=np.uint16).reshape(5, 2, 7, 3)
-        old = backend_registry.BackendSelection(
-            backend_registry.BackendCandidate(
-                "sigma_clip_fused_chunk", "openmp_cpu", "sigma_clip_fused_chunk"), object())
-        numpy = backend_registry.BackendSelection(None, None)
         with (
             mock.patch.object(ops, "_fallback_preference", return_value="auto"),
+            mock.patch.object(ops, "_load_compiled_module_result", return_value=(object(), None)),
             mock.patch.object(ops, "_select_sigma_clip_fused_chunk_backend",
-                              side_effect=lambda pref: old if pref == "cpu" else numpy) as select,
+                              wraps=ops._select_sigma_clip_fused_chunk_backend) as select,
         ):
             for data in (stack, stack[:, :, ::-1], stack[..., 0], np.repeat(stack[..., :1], 4, axis=3)):
                 result, path = ops._run_window(data, None, 3., 3., 5)
@@ -585,8 +582,8 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
         masks = np.ones(stack.shape[:3], np.uint8)
         masks[0, 0] = 0
         with mock.patch.object(ops, "_fallback_preference", return_value="auto"), \
-                mock.patch.object(ops, "sigma_clip_fused_chunk_compiled_cuda",
-                                  wraps=ops.sigma_clip_fused_chunk_compiled_cuda) as cuda:
+                mock.patch.object(module, "sigma_clip_rgb_window_cuda",
+                                  wraps=module.sigma_clip_rgb_window_cuda) as cuda:
             shared = ops.sigma_clip_window(tuple(stack), masks[0], 1., 1.)
             per_frame = ops.sigma_clip_window(stack, masks, 1., 1.)
         self.assertEqual(cuda.call_count, 2)
@@ -595,6 +592,80 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
         np.testing.assert_array_equal(shared[1], 10)
         np.testing.assert_array_equal(per_frame[1], 10)
 
+    def test_cuda_rgb_window_output_and_admission(self) -> None:
+        ops = sigma_clip_chunk_ops
+        module = self._compiled_module()
+        if not build_info().get("cuda") or not module.cuda_memory_info().get("available"):
+            self.skipTest("CUDA runtime unavailable")
+        self.addCleanup(module.clear_cuda_host_io_cache)
+        rng = np.random.default_rng(451)
+        for dtype in (np.uint8, np.uint16):
+            for n, sigma in ((5, 1.4), (11, 3.)):
+                stack = rng.integers(0, np.iinfo(dtype).max + 1, (n, 3, 257, 3), dtype=dtype)
+                stack[:, 0, :2] = 0
+                stack[0, 0, 0] = np.iinfo(dtype).max
+                stack[:2, 0, 1] = [[1, 2, 7], [2, 3, 8]]
+                masks = rng.choice(np.array([0, 1, 255], np.uint8), size=stack.shape[:3])
+                masks[:, 0, :3] = 255
+                masks[2:, 0, 1] = 0
+                masks[:, 0, 2] = 0
+                frames = tuple(frame.copy() for frame in stack)
+                for mask in (None, masks[0], masks):
+                    with mock.patch.object(ops, "_fallback_preference", return_value="numpy"):
+                        ref = ops.sigma_clip_window(stack, mask, sigma, sigma)
+                    module.clear_cuda_host_io_cache()
+                    with (
+                        mock.patch.object(ops, "_fallback_preference", return_value="auto"),
+                        mock.patch.object(ops, "_run_admitted_cuda", wraps=ops._run_admitted_cuda) as admit,
+                    ):
+                        result, backend = ops._run_window(frames, mask, sigma, sigma, 5)
+                    self.assertEqual(backend, "cuda_rgb_window")
+                    np.testing.assert_array_equal(result, ref, strict=True)
+                    peak = stack.nbytes + result.nbytes + (0 if mask is None else mask.nbytes)
+                    self.assertEqual(admit.call_args.args[0].peak_device_bytes, peak)
+                    self.assertEqual(module.cuda_host_io_cache_info()["last_device_peak_bytes"], peak)
+                np.testing.assert_array_equal(frames, stack)
+
+    def test_cuda_rgb_window_only_retries_typed_failures_on_direct_cpu(self) -> None:
+        ops = sigma_clip_chunk_ops
+        module = mock.Mock()
+        module.sigma_clip_rgb_window_cuda = mock.Mock()
+        module.sigma_clip_rgb_window = mock.Mock(return_value=np.zeros((1, 3, 3), np.uint16))
+        selected = backend_registry.select_backend(
+            "sigma_clip_window", load_module=lambda: (module, None), build_info={"cuda": True})
+        frames = np.zeros((5, 1, 3, 3), np.uint16)
+        with (
+            mock.patch.object(ops, "_fallback_preference", return_value="auto"),
+            mock.patch.object(ops, "_resolve_backend", return_value=selected),
+            mock.patch.object(ops, "_load_compiled_module_result", return_value=(module, None)),
+            mock.patch.object(ops, "_run_fused_chunk", side_effect=AssertionError),
+            mock.patch.object(ops, "_run_admitted_cuda") as launch,
+        ):
+            launch.side_effect = CustomOpResourceExhaustedError("no VRAM")
+            result, backend = ops._run_window(frames, None, 1.4, 1.4, 5)
+            self.assertEqual(backend, "cpu_rgb_window")
+            np.testing.assert_array_equal(result, 0)
+            launch.side_effect = RuntimeError("kernel failed")
+            with self.assertRaisesRegex(RuntimeError, "kernel failed"):
+                ops.sigma_clip_window(frames, rej_high=1.4)
+            module.sigma_clip_rgb_window.assert_called_once()
+            self.assertEqual(launch.call_count, 2)
+
+    def test_window_prefers_direct_cpu_over_stacked_cuda(self) -> None:
+        ops = sigma_clip_chunk_ops
+        stack = np.full((3, 2, 4, 3), 17, np.uint16)
+        module = mock.Mock(spec=["sigma_clip_fused_chunk_cuda", "sigma_clip_rgb_window"])
+        module.sigma_clip_fused_chunk_cuda = mock.Mock(side_effect=AssertionError)
+        module.sigma_clip_rgb_window = mock.Mock(return_value=stack[0].copy())
+        with (
+            mock.patch.object(ops, "_fallback_preference", return_value="auto"),
+            mock.patch.object(ops, "_load_compiled_module_result", return_value=(module, None)),
+            mock.patch.object(ops, "_run_fused_chunk", side_effect=AssertionError),
+        ):
+            _, backend = ops._run_window(stack, None, 1., 1., 5)
+        self.assertEqual(backend, "cpu_rgb_window")
+        module.sigma_clip_rgb_window.assert_called_once()
+
     def test_window_logs_the_backend_that_completed_after_retry(self) -> None:
         ops = sigma_clip_chunk_ops
         cuda = backend_registry.BackendSelection(
@@ -602,7 +673,7 @@ class TestSigmaClipCustomOps(CustomOpsTestCase):
                 "sigma_clip_fused_chunk", "cuda_host_io", "sigma_clip_fused_chunk_cuda"),
             mock.Mock(),
         )
-        frames = np.full((3, 2, 7, 3), 17, np.uint16)
+        frames = np.full((3, 2, 7, 4), 17, np.uint16)  # stacked fallback
         with (
             mock.patch.object(ops, "_resolve_backend", return_value=cuda),
             mock.patch.object(ops, "sigma_clip_fused_chunk_compiled_cuda",

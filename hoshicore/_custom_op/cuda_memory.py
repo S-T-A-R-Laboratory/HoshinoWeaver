@@ -119,6 +119,21 @@ def estimate_camera_model_remap(
     )
 
 
+def estimate_sigma_clip_window(
+    *, n_frames: int, plane_size: int, dtype_bytes: int, mask_bytes: int = 0
+) -> CudaMemoryEstimate:
+    if n_frames <= 0 or plane_size <= 0 or plane_size % 3 or dtype_bytes not in (1, 2):
+        raise ValueError("sigma clip window requires nonempty uint8/uint16 RGB frames")
+    if mask_bytes not in (0, plane_size // 3, n_frames * (plane_size // 3)):
+        raise ValueError("sigma clip window requires shared or per-frame spatial masks")
+    return CudaMemoryEstimate(
+        logical_op="sigma_clip_window",
+        peak_device_bytes=(n_frames + 1) * plane_size * dtype_bytes + mask_bytes,
+        confidence="exact",
+        reason="RGB device stack, optional spatial masks and one integer output frame",
+    )
+
+
 def estimate_median_reduce_chunk(
     *, n_frames: int, plane_size: int, dtype_bytes: int
 ) -> CudaMemoryEstimate:
@@ -660,6 +675,7 @@ _CUDA_STATIC_MEMORY_ESTIMATORS: dict[
         estimate_matching_cosine_bidirectional_nearest
     ),
     "median_reduce_chunk": estimate_median_reduce_chunk,
+    "sigma_clip_window": estimate_sigma_clip_window,
     "star_mask_dog": estimate_star_mask_dog,
     "star_shrink_dog_process": estimate_star_shrink_dog_process,
     "star_shrink_process": estimate_star_shrink_process,

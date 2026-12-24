@@ -224,8 +224,8 @@ synthetic starfield。
   每个地景 Sigma 用例的 JSON 结果记录生效的 `rej_high` 和 `rej_low`。
   终端和 JSON 的 `custom_backends` 显示实际完成计算的路径，JSON 的
   `results.<case>.backend_samples` 按计时顺序记录每轮路径，不含预热。
-  `cpu_rgb_window` 表示 CPU 直接读帧，`cpu` 表示常规 CPU 分块，另有 `cuda` 和
-  `numpy`。自动模式下，不超过 10 帧且双侧阈值均 ≥ 3σ 的窗口会跳过裁剪，
+  `cpu_rgb_window` 和 `cuda_rgb_window` 表示直接读取 RGB 帧，
+  `cpu`、`cuda` 和 `numpy` 表示常规分块。自动模式下，不超过 10 帧且双侧阈值均 ≥ 3σ 的窗口会跳过裁剪，
   能直接读取 RGB 帧时优先 CPU。其他窗口可能优先 CUDA。整窗收益包括减少掩码复制、整幅双精度
   统计数组及均值计算的内存开销，不代表裁剪循环本身的加速比。
 - `python -m bench.cpu.max_stack`

@@ -15,7 +15,7 @@ from hoshicore._custom_op.backend_registry import BackendSelection
 from hoshicore._custom_op.backend_registry import native_backend_available as _native_backend_available
 from hoshicore._custom_op.backend_registry import run_with_accelerator_fallback
 from hoshicore._custom_op.backend_registry import resolve_backend as _resolve_backend
-from hoshicore._custom_op.cuda_memory import cuda_chunk_memory_model
+from hoshicore._custom_op.cuda_memory import cuda_chunk_memory_model, estimate_sigma_clip_window
 from hoshicore._custom_op.cuda_memory import run_admitted_cuda as _run_admitted_cuda
 from hoshicore.component.data_container import FastGaussianParam
 
@@ -504,8 +504,8 @@ def sigma_clip_window(
 ) -> np.ndarray:
     """Return the rounded window mean with shared or per-frame spatial masks.
 
-    A black pixel is valid unless masked. The CPU can read independent RGB
-    frames directly. Other backends keep the existing chunk and retry policy.
+    A black pixel is valid unless masked. CPU and CUDA read independent RGB
+    frames with spatial masks. Other layouts use the stacked chunk backend.
     """
     result, backend = _run_window(frames, masks, rej_high, rej_low, max_iter)
     if debug_enabled():
@@ -540,17 +540,19 @@ def _run_window(
     channels = shape[2] if len(shape) == 3 else 1
     direct_rgb = channels == 3 and all(f.flags.c_contiguous and f.flags.aligned for f in frames)
     preference = _fallback_preference()
-    prefer_cpu = no_rejection and direct_rgb and preference == "auto"
-    selection = _select_sigma_clip_fused_chunk_backend("cpu" if prefer_cpu else preference)
-    if selection.backend == "openmp_cpu" and direct_rgb:
-        kernel = getattr(selection.module, "sigma_clip_rgb_window", None)
-        if kernel is not None:
-            _apply_compiled_threads("sigma_clip_fused_chunk", frames[0])
-            return kernel(tuple(frames), masks, rej_high, rej_low, max_iter), "cpu_rgb_window"
-    if prefer_cpu:
-        # An older extension may only support the stacked CPU and CUDA kernels.
-        selection = _select_sigma_clip_fused_chunk_backend(preference)
+    if direct_rgb and preference != "numpy":
+        selected = _resolve_backend(
+            "sigma_clip_window", "cpu" if no_rejection else preference,
+            load_module=_load_compiled_module_result,
+        )
+        if selected.native:
+            result = _run_rgb_window(selected, tuple(frames), masks, rej_high, rej_low, max_iter)
+            if result is not None:
+                return result
+            # Do not retry an exhausted accelerator through the chunk interface.
+            preference = "cpu"
 
+    selection = _select_sigma_clip_fused_chunk_backend(preference)
     stack = np.asarray(frames).reshape(n, -1)
     # A shared mask only affects the final image. No per-frame expansion is needed.
     flat_masks = None
@@ -564,3 +566,31 @@ def _run_window(
     if masks is not None and masks.ndim == 2:
         result[masks == 0] = 0
     return result, backend
+
+
+def _run_rgb_window(
+    selection: BackendSelection, frames: tuple[np.ndarray, ...], masks: np.ndarray | None,
+    rej_high: float, rej_low: float, max_iter: int,
+) -> tuple[np.ndarray, str] | None:
+    """Retry a typed accelerator failure directly on the original, unstacked frames."""
+    args = (frames, masks, rej_high, rej_low, max_iter)
+
+    def bind(choice: BackendSelection):
+        if choice.candidate is None:
+            return "numpy", lambda: None
+        kernel = getattr(choice.module, choice.candidate.kernel_name, None)
+        if not callable(kernel):
+            return "unavailable", lambda: None
+        if choice.backend == "cuda_host_io":
+            estimate = estimate_sigma_clip_window(
+                n_frames=len(frames), plane_size=frames[0].size, dtype_bytes=frames[0].itemsize,
+                mask_bytes=0 if masks is None else masks.nbytes,
+            )
+            return "cuda", lambda: (_run_admitted_cuda(estimate, kernel, *args), "cuda_rgb_window")
+        _apply_compiled_threads("sigma_clip_window", frames[0])
+        return "cpu", lambda: (kernel(*args), "cpu_rgb_window")
+
+    return run_with_accelerator_fallback(
+        "sigma_clip_window", selection, bind, lambda run: run(),
+        load_module=_load_compiled_module_result, log=_debug_log,
+    )
