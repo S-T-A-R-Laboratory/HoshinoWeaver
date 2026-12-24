@@ -143,6 +143,28 @@ class TestSlidingWindowMaxBasic:
 
 
 class TestSlidingWindowMaxDisk:
+    @pytest.mark.parametrize("n", [1, 2, 3, 5])
+    async def test_disk_suffix_written_once(self, tmp_path, monkeypatch, n):
+        from hoshicore.ops import timelapse_ops
+
+        class CountingBuffer(timelapse_ops.DiskFrameBuffer):
+            writes = 0
+
+            def __init__(self):
+                super().__init__(temp_path=tmp_path)
+
+            def append(self, frame, weight=None):
+                type(self).writes += 1
+                super().append(frame, weight)
+
+        monkeypatch.setattr(timelapse_ops, "DiskFrameBuffer", CountingBuffer)
+        rng = np.random.default_rng(914)
+        frames = [rng.integers(0, 65536, (4, 9, 3), dtype=np.uint16) for _ in range(13)]
+        actual = await _run_op(frames, n, "disk")
+        np.testing.assert_array_equal(actual, _naive_sliding_max(frames, n))
+        assert CountingBuffer.writes == len(frames) + (len(frames) // n) * (n - 1)
+        assert not list(tmp_path.iterdir())
+
     async def test_disk_mode_matches_memory(self):
         n = 3
         m = 7

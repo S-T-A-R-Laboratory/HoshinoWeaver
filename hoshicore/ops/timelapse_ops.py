@@ -104,12 +104,13 @@ class SlidingWindowMaxOp(BaseOp):
                         # Warmup: window [0, t], output = prefix[t]
                         await self._broadcast_outputs({"result": prefix_running.copy()})
                     elif j < n - 1:
-                        # output = max(prev_suffix[j+1], prefix[j])
-                        prev_suffix_frame = prev_suffix_buf[j + 1][0]
+                        # Suffixes were appended in reverse order. Read suffix[j+1]
+                        # without retaining the mmap across buffer cleanup on Windows.
+                        assert prev_suffix_buf is not None
                         output_frame = await self._run_cpu(
                             custom_max_combine,
                             prefix_running.copy(),
-                            prev_suffix_frame,
+                            prev_suffix_buf[n - 2 - j][0],
                         )
                         await self._broadcast_outputs({"result": output_frame})
                     else:
@@ -130,20 +131,16 @@ class SlidingWindowMaxOp(BaseOp):
                     prev_suffix_buf = None
 
                 # --- SUFFIX: reverse scan of raw frames (for next block) ---
-                if not upstream_exhausted:
+                if not upstream_exhausted and n > 1:
                     prev_suffix_buf = _create_buffer(buffer_mode)
                     suffix_running = raw_buf[actual_len - 1][0].copy()
                     prev_suffix_buf.append(suffix_running)
-                    for j in range(actual_len - 2, -1, -1):
+                    # suffix[0] never contributes to the next block.
+                    for j in range(actual_len - 2, 0, -1):
                         suffix_running = np.maximum(raw_buf[j][0], suffix_running)
                         prev_suffix_buf.append(suffix_running)
 
-                    # Reverse the buffer so index 0 = suffix[0]
-                    reordered = _create_buffer(buffer_mode)
-                    for j in range(actual_len - 1, -1, -1):
-                        reordered.append(prev_suffix_buf[j][0])
-                    prev_suffix_buf.cleanup()
-                    prev_suffix_buf = reordered
+                    del suffix_running
 
                 raw_buf.cleanup()
                 global_offset += actual_len
