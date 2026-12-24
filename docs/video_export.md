@@ -46,7 +46,8 @@ H.264 宽度在 420/422 下向上调整到偶数，高度在 420 下同样调整
 
 无压缩 AVI 分支保存 Rec.709 编码的完整范围 RGB8，按约定解释，**不内嵌色彩标签**或 ICC。该分支仅在 FFmpeg 中执行缩放和 RGB 写入；播放器或下游编辑软件需要按Rec.709 解释像素。回执的 `color_space=bt709` 描述像素约定，不代表 AVI 内存在该标记。
 
-- 普通图片的 ICC 通过已有 EXIF 分支传入，使用 Pillow zImageCms/LittleCMS 转换至 sRGB，再转换至 BT.709 曲线；按第一版约定，ICC 处理前量化至 8 位。
+- 对实际存储与声明位深一致的 uint8、uint16 图片，按位深和输入曲线缓存查找表。带 ICC 时只用查表完成转换前的 8 位量化和转换后的 sRGB 曲线映射。浮点像素和 ProPhoto 色域变换仍按原公式逐像素计算。
+- 普通图片的 ICC 通过已有 EXIF 分支传入，使用 Pillow ImageCms/LittleCMS 转换至 sRGB，再转换至 BT.709 曲线；按第一版约定，ICC 处理前量化至 8 位。
 - 没有 ICC 的普通图片假定 sRGB，并记录警告；可通过 `video_input_color` 显式指定。
 - `auto` 只使用传入的 ICC，不根据源文件路径、后缀或解析后端推断当前像素空间。源 ICC 是否仍与解码后像素匹配，由调用方保证。
 - 解码改变色彩编码时，应显式指定实际输入空间。`rawpy_prophoto` 是手动选择的ProPhoto 原色＋BT.709 近似曲线转换；仅适用于匹配这一约定的像素，不代表所有 RAW。线性 sRGB 使用 `linear_srgb`；PS 生成 TIFF 时应使用生成文件中匹配像素的 ICC。

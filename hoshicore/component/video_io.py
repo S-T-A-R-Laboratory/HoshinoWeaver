@@ -248,9 +248,26 @@ def _srgb_to_709(values: np.ndarray) -> np.ndarray:
     return _linear_to_709(linear)
 
 
-_SRGB_TO_709_LUT = np.rint(
-    _srgb_to_709(np.arange(256, dtype=np.float32) / 255) * 255).astype(
-        np.uint8)
+def _encode_bgr8(normalized: np.ndarray, color: str) -> np.ndarray:
+    if color == "rawpy_prophoto":
+        rgb = _709_to_linear(normalized[:, :, ::-1])
+        converted = _linear_to_709(rgb @ _PROPHOTO_TO_SRGB.T)[:, :, ::-1]
+    elif color == "linear_srgb":
+        converted = _linear_to_709(normalized)
+    elif color == "srgb":
+        converted = _srgb_to_709(normalized)
+    elif color == "bt709":
+        converted = normalized
+    else:
+        raise ValueError(f"Unknown video input color: {color}")
+    return np.rint(np.clip(converted, 0, 1) * 255).astype(np.uint8)
+
+
+@lru_cache(maxsize=6)
+def _integer_video_lut(dtype: np.dtype, color: str) -> np.ndarray:
+    maximum = np.iinfo(dtype).max
+    codes = np.arange(maximum + 1, dtype=np.float32)
+    return _encode_bgr8(codes / float(maximum), color)
 
 
 @lru_cache(maxsize=8)
@@ -290,43 +307,32 @@ class VideoColorConverter:
             maximum = 1.0  # bare float arrays use normalized [0, 1]
         else:
             raise ValueError(f"Unsupported video image dtype: {dtype}")
-        normalized = np.nan_to_num(array.astype(np.float32) / maximum,
-                                   nan=0.0,
-                                   posinf=1.0,
-                                   neginf=0.0)
-        normalized = np.clip(normalized, 0, 1)
         color = self.input_color
-        profile = getattr(exif, "colorprofile", None)
-        if color == "auto":
-            if profile:
-                rgb = Image.fromarray(
-                    np.rint(normalized[:, :, ::-1] * 255).astype(np.uint8))
-                rgb = ImageCms.applyTransform(rgb,
-                                              _icc_transform(bytes(profile)))
-                return np.ascontiguousarray(
-                    _SRGB_TO_709_LUT[np.asarray(rgb)][:, :, ::-1])
-            else:
-                color = "srgb"
-                if not self._warned_missing_profile:
-                    logger.warning(
-                        "Video input has no ICC profile; assuming sRGB. "
-                        "Set video_input_color to override.")
-                    self._warned_missing_profile = True
-        if color == "rawpy_prophoto":
-            # Explicitly selected ProPhoto primaries and BT.709-like transfer.
-            rgb = _709_to_linear(normalized[:, :, ::-1])
-            rgb = rgb @ _PROPHOTO_TO_SRGB.T
-            converted = _linear_to_709(rgb)[:, :, ::-1]
-        elif color == "linear_srgb":
-            converted = _linear_to_709(normalized)
-        elif color == "srgb":
-            converted = _srgb_to_709(normalized)
-        elif color == "bt709":
-            converted = normalized
+        profile = getattr(exif, "colorprofile", None) if color == "auto" else None
+        if profile:
+            # Only quantize before LittleCMS. Apply the sRGB transfer afterwards.
+            color = "bt709"
+        elif color == "auto":
+            color = "srgb"
+            if not self._warned_missing_profile:
+                logger.warning(
+                    "Video input has no ICC profile; assuming sRGB. "
+                    "Set video_input_color to override.")
+                self._warned_missing_profile = True
+
+        # FloatImage can declare an integer range while storing fractional samples.
+        if (array.dtype == dtype and dtype in (np.uint8, np.uint16)
+                and color in ("srgb", "linear_srgb", "bt709")):
+            bgr = _integer_video_lut(dtype, color)[array]
         else:
-            raise ValueError(f"Unknown video input color: {color}")
-        return np.ascontiguousarray(
-            np.rint(np.clip(converted, 0, 1) * 255).astype(np.uint8))
+            normalized = np.nan_to_num(array.astype(np.float32) / maximum,
+                                       nan=0.0, posinf=1.0, neginf=0.0)
+            bgr = _encode_bgr8(np.clip(normalized, 0, 1), color)
+        if profile:
+            rgb = ImageCms.applyTransform(Image.fromarray(bgr[:, :, ::-1]),
+                                          _icc_transform(bytes(profile)))
+            bgr = _integer_video_lut(np.dtype("uint8"), "srgb")[np.asarray(rgb)[:, :, ::-1]]
+        return np.ascontiguousarray(bgr)
 
 
 class FFmpegVideoWriter:

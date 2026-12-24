@@ -96,6 +96,31 @@ def test_video_options_require_an_output_path_and_share_op_defaults():
                         if "default" in entry}
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+@pytest.mark.parametrize("mode", ["srgb", "bt709", "linear_srgb", "auto"])
+def test_integer_video_lut_matches_float_path_for_every_code(dtype, mode):
+    codes = np.arange(np.iinfo(dtype).max + 1, dtype=dtype).reshape(-1, 256)
+    frame = np.stack([codes, codes[::-1], codes[:, ::-1], codes], axis=-1)[:, ::-1]
+    frame.flags.writeable = False
+    converter = VideoColorConverter(mode)
+    reference = FloatImage(frame.astype(np.float32), frame.dtype)
+    output = converter.convert(frame)
+    np.testing.assert_array_equal(output, converter.convert(reference), strict=True)
+    assert output.flags.c_contiguous and not np.shares_memory(frame, output)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_integer_icc_quantization_matches_float_path(dtype):
+    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    exif = ExifData({}, icc)
+    codes = np.arange(np.iinfo(dtype).max + 1, dtype=dtype).reshape(-1, 256)
+    frame = np.stack([codes, codes[::-1], codes[:, ::-1]], axis=-1)
+    converter = VideoColorConverter()
+    reference = FloatImage(frame.astype(np.float32), frame.dtype)
+    np.testing.assert_array_equal(converter.convert(frame, exif),
+                                  converter.convert(reference, exif), strict=True)
+
+
 def test_icc_conversion_preserves_source_and_applies_transfer():
     icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
     exif = ExifData({"example": "unchanged"}, icc)
