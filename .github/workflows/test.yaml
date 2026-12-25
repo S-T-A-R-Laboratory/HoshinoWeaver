@@ -57,6 +57,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libturbojpeg0-dev clang libegl1
 
+      - name: Enable real video export tests
+        if: matrix.python-version == '3.12'
+        run: |
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          python -c "from hoshicore.component.video_io import probe_ffmpeg; print(probe_ffmpeg(None))"
+
       - name: Build C++ custom ops
         run: python csrc/build_ops.py --compiler gcc
 
