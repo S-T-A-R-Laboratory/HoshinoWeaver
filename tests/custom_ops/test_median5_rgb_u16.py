@@ -234,3 +234,102 @@ def test_shared_mask_frames_fallback_and_errors(monkeypatch):
         valid = np.broadcast_to(mask, (len(items), *mask.shape))
         np.testing.assert_array_equal(masked_median_frames(items, mask),
                                       _reference(np.stack(items), valid))
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+@pytest.mark.parametrize("n", range(2, 10))
+def test_short_rgb_window_every_mask_and_partial_tile(native, monkeypatch, n, dtype):
+    rng = np.random.default_rng(917 + n)
+    width = 2**n + 129
+    limit = np.iinfo(dtype).max
+    stack = rng.integers(0, limit + 1, (n, 1, width, 3), dtype=dtype)
+    stack[0] = [0, limit, 1]
+    stack[1] = [limit, limit - 1, 2]
+    # At pixels 1 and 3 black is respectively the sole valid sample and one of two.
+    stack[0, 0, [1, 3]] = 0
+    bits = np.arange(width) % (2**n)
+    masks = (((bits >> np.arange(n)[:, None, None]) & 1) * 255).astype(np.uint8)
+    stack.flags.writeable = masks.flags.writeable = False
+    expected = _reference(stack, masks)
+    kernel = native.masked_median_rgb_window
+    actual = kernel(tuple(stack), masks)
+    np.testing.assert_array_equal(actual[0, 1], [0, 0, 0])
+    np.testing.assert_array_equal(actual[0, 3], [limit // 2, (limit - 1) // 2, 1])
+    np.testing.assert_array_equal(actual, expected, strict=True)
+    calls = []
+
+    def run(frames, valid):
+        assert all(np.shares_memory(f, stack[i]) for i, f in enumerate(frames))
+        calls.append(valid.ndim)
+        return kernel(frames, valid)
+
+    monkeypatch.setattr(native, "masked_median_rgb_window", run)
+    np.testing.assert_array_equal(masked_median(stack, masks), expected, strict=True)
+    np.testing.assert_array_equal(masked_median(stack, masks != 0), expected, strict=True)
+    shared = masks[0] != 0
+    expected = _reference(stack, np.broadcast_to(shared, masks.shape))
+    np.testing.assert_array_equal(masked_median_frames(tuple(stack), shared), expected, strict=True)
+    # Five uint16 frames still use the dedicated ISA-dispatched kernel.
+    assert calls == ([] if n == 5 and dtype == np.uint16 else [3, 3, 2])
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_short_rgb_window_parallel_and_no_mask(native, dtype):
+    stack = np.random.default_rng(657).integers(0, np.iinfo(dtype).max + 1,
+                                                (4, 257, 257, 3), dtype=dtype)
+    masks = (stack[..., 0] % 3 != 0).astype(np.uint8)
+    np.testing.assert_array_equal(masked_median(stack, masks), _reference(stack, masks), strict=True)
+    np.testing.assert_array_equal(masked_median_frames(tuple(stack)),
+                                  np.median(stack, axis=0).astype(dtype), strict=True)
+
+
+def test_short_rgb_window_validation(native):
+    frames = tuple(np.zeros((4, 5, 3), np.uint16) for _ in range(3))
+    kernel = native.masked_median_rgb_window
+    for bad in (frames[:1], frames * 4):
+        with pytest.raises(ValueError, match="2 to 9"):
+            kernel(bad, None)
+    with pytest.raises(ValueError, match="mask"):
+        kernel(frames, np.ones((2, 4, 5), np.uint8))
+    with pytest.raises(ValueError, match="frames"):
+        kernel((*frames, frames[0][:1]), None)
+    with pytest.raises(TypeError):
+        kernel((*frames, frames[0][:, ::-1]), None)
+
+
+def test_short_rgb_window_fallback_and_errors(monkeypatch):
+    stack, masks = _window(2, 33)
+    stack, masks = stack[:4], masks[:4]
+    ref = _reference(stack, masks)
+    monkeypatch.setattr(median_ops, "_fallback_preference", lambda: "cpu")
+    for module in (None, SimpleNamespace(masked_median5_rgb_u16=object())):
+        monkeypatch.setattr(median_ops, "_load_compiled_module_result", lambda m=module: (m, None))
+        np.testing.assert_array_equal(masked_median(stack, masks), ref, strict=True)
+
+    def fail(*args):
+        raise RuntimeError("short window failed")
+
+    module = SimpleNamespace(masked_median_rgb_window=fail)
+    monkeypatch.setattr(median_ops, "_load_compiled_module_result", lambda: (module, None))
+    with pytest.raises(RuntimeError, match="short window failed"):
+        masked_median(stack, masks)
+    for n in (1, 10):
+        frames = np.repeat(stack[:1], n, axis=0)
+        valid = np.repeat(masks[:1], n, axis=0)
+        np.testing.assert_array_equal(masked_median(frames, valid), _reference(frames, valid),
+                                      strict=True)
+    for frames, valid in ((stack[:, :, ::-1], masks), (stack, masks[:, :, ::-1])):
+        np.testing.assert_array_equal(masked_median(frames, valid), _reference(frames, valid),
+                                      strict=True)
+    monkeypatch.setattr(median_ops, "_fallback_preference", lambda: "numpy")
+    np.testing.assert_array_equal(masked_median(stack, masks), ref, strict=True)
+
+
+@pytest.mark.parametrize("n", [2, 3, 8, 9])
+def test_fully_valid_windows_retain_chunk_dispatch(monkeypatch, native, n):
+    stack = np.zeros((n, 2, 3, 3), np.uint16)
+    masks = np.ones(stack.shape[:3], np.uint8)
+    expected = stack[0]
+    monkeypatch.setattr(median_ops, "median_reduce_chunk", lambda stack: expected)
+    assert masked_median(stack, masks) is expected
+    assert masked_median_frames(tuple(stack), masks[0]) is expected

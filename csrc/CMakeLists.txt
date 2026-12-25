@@ -78,6 +78,10 @@ add_library(hnw_ops_cpu_max STATIC
 
 add_library(hnw_ops_cpu_median STATIC
     ops/cpu/median/median_ops.cpp
+    ops/cpu/median/median_window.cpp
+)
+set_property(SOURCE ops/cpu/median/median_window.cpp APPEND PROPERTY
+    COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU>:-ftree-vectorize>"
 )
 hnw_add_cpu_simd_source(hnw_ops_cpu_median ops/cpu/median/median5_simd.cpp)
 

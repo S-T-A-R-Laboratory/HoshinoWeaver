@@ -179,6 +179,8 @@ _CANDIDATES: tuple[BackendCandidate, ...] = (
     ),
     BackendCandidate("median_reduce_chunk", "openmp_cpu", "median_reduce_chunk"),
     BackendCandidate("masked_median", "openmp_cpu", "masked_median5_rgb_u16", dtypes=("uint16",)),
+    BackendCandidate("masked_median_window", "openmp_cpu", "masked_median_rgb_window",
+                     dtypes=("uint8", "uint16")),
     BackendCandidate("equalize_noise_correct", "openmp_cpu", "equalize_noise_correct"),
     BackendCandidate("noise_fill_local_mean", "openmp_cpu", "noise_fill_local_mean"),
     BackendCandidate("noise_equalization_params", "openmp_cpu", "noise_equalization_params"),

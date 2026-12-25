@@ -53,8 +53,6 @@ def _try_median5_rgb_u16(stack: np.ndarray, masks: np.ndarray) -> tuple[np.ndarr
         or not stack.flags.c_contiguous or not stack.flags.aligned
         or not masks.flags.c_contiguous
     ):
-        if debug_enabled():
-            _debug_log("masked_median: general path for this shape, dtype or layout")
         return None
     return _run_median5_cpu(stack, masks)
 
@@ -84,6 +82,36 @@ def _run_median5_cpu(
     return result, isa
 
 
+def _try_median_window(
+    frames: Sequence[np.ndarray] | np.ndarray, masks: np.ndarray | None
+) -> np.ndarray | None:
+    """Read short RGB windows directly, with shared or per-frame spatial masks."""
+    if not 2 <= len(frames) <= 9:
+        return None
+    # Keep the chunk path for full 2–3 frame windows and GPU candidates from eight.
+    if masks is None and not 4 <= len(frames) <= 7:
+        return None
+    first = frames[0]
+    if (first.ndim != 3 or first.shape[2] != 3 or first.dtype not in (np.uint8, np.uint16)
+            or not first.size or first.size > np.iinfo(np.int32).max
+            or any(f.shape != first.shape or f.dtype != first.dtype
+                   or not f.flags.c_contiguous or not f.flags.aligned for f in frames)):
+        return None
+    if masks is not None:
+        if masks.dtype not in (np.uint8, np.bool_) or not masks.flags.c_contiguous:
+            return None
+        masks = masks.view(np.uint8)
+    selection = _resolve_backend(
+        "masked_median_window", _fallback_preference(), load_module=_load_compiled_module_result
+    )
+    if not selection.native:
+        return None
+    _apply_compiled_threads("masked_median_window", first)
+    if debug_enabled():
+        _debug_log(f"masked_median: cpu window n={len(frames)} dtype={first.dtype}")
+    return selection.module.masked_median_rgb_window(tuple(frames), masks)
+
+
 def masked_median_frames(
     frames: Sequence[np.ndarray], mask: np.ndarray | None = None
 ) -> np.ndarray:
@@ -105,6 +133,11 @@ def masked_median_frames(
         native = _run_median5_cpu(frames, mask)
         if native is not None:
             return native[0]
+    if 2 <= len(frames) <= 9 and mask is not None and np.all(mask):
+        mask = None
+    window = _try_median_window(frames, mask)
+    if window is not None:
+        return window
     stack = np.stack(frames, dtype=frames[0].dtype)
     masks = np.empty(stack.shape[:3], dtype=np.uint8)
     masks[:] = 1 if mask is None else mask
@@ -152,11 +185,19 @@ def masked_median(stack: np.ndarray, masks: np.ndarray) -> np.ndarray:
         raise ValueError("masked_median: masks must have shape (N,H,W)")
     if stack.dtype.kind not in "iuf":
         raise ValueError("masked_median: expected real numeric samples")
+    if masks.dtype == np.bool_:
+        masks = masks.view(np.uint8)
     native = _try_median5_rgb_u16(stack, masks)
     if native is not None:
         return native[0]
-    if stack.dtype in _SUPPORTED_DTYPES and np.all(masks):
+    full = stack.dtype in _SUPPORTED_DTYPES and np.all(masks)
+    window = _try_median_window(stack, None if full else masks)
+    if window is not None:
+        return window
+    if full:
         return median_reduce_chunk(stack)
+    if debug_enabled():
+        _debug_log("masked_median: numpy row sort")
     return _masked_median_numpy(stack, masks)
 
 

@@ -296,6 +296,7 @@ py::array median_reduce_chunk_dispatch(const py::array& stack, bool skip_zero_rg
 } // namespace
 
 void bind_median_ops(py::module_& m) {
+    bind_median_window(m);
     m.def("median5_auto_isa", [] { return median5_dispatch().select().isa.name; });
     m.def("masked_median5_rgb_u16", &masked_median5_rgb_u16, py::arg("stack").noconvert(),
           py::arg("masks").noconvert(), py::arg("generic") = false,

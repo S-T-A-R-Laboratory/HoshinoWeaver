@@ -215,7 +215,7 @@ GROUND_SIGMA_CASES = ("sigma_clip_ground", "sigma_clip_ground_stacked", "sigma_c
 TIGHT_WINDOW_SIGMA = 1.4
 CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES, "mean_ground_rolling",
               "sigma_clip_window_rgb_compiled", *GROUND_SIGMA_CASES,
-              "sky_window_stack_cpu", "weighted_max_window"]
+              "sky_window_stack_cpu", "weighted_max_window", "masked_median_window"]
 SUITE_ID = "cpu.kernels"
 
 
@@ -1775,13 +1775,19 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         registry["sigma_clip_ground_tight"] = lambda: bench_ground(TIGHT_WINDOW_SIGMA, TIGHT_WINDOW_SIGMA)
 
     executed_isa = None
-    if requested_cases and "median5_rgb_u16" in requested_cases:
+    if requested_cases and {"median5_rgb_u16", "masked_median_window"}.intersection(requested_cases):
+        if (not 2 <= len(frames) <= 9 or frames[0].dtype not in (np.uint8, np.uint16)
+                or frames[0].ndim != 3 or frames[0].shape[2] != 3):
+            raise ValueError("masked_median_window requires 2-9 uint8/uint16 RGB frames")
         window = np.stack(frames)
         rng = np.random.default_rng(args.seed)
         masks = np.empty(window.shape[:3], dtype=np.uint8)
         for mask in masks:
             mask[:] = rng.random(mask.shape, dtype=np.float32) < args.mask_density
 
+        registry["masked_median_window"] = lambda: median_ops.masked_median(window, masks)
+
+    if requested_cases and "median5_rgb_u16" in requested_cases:
         def bench_median5():
             nonlocal executed_isa
             native = median_ops._try_median5_rgb_u16(window, masks)

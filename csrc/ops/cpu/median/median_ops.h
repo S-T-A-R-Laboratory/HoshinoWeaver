@@ -7,3 +7,4 @@
 namespace py = pybind11;
 
 void bind_median_ops(py::module_& m);
+void bind_median_window(py::module_& m);
