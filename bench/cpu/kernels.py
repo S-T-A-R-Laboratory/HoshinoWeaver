@@ -215,7 +215,7 @@ GROUND_SIGMA_CASES = ("sigma_clip_ground", "sigma_clip_ground_stacked", "sigma_c
 TIGHT_WINDOW_SIGMA = 1.4
 CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES, "mean_ground_rolling",
               "sigma_clip_window_rgb_compiled", *GROUND_SIGMA_CASES,
-              "sky_window_stack_cpu"]
+              "sky_window_stack_cpu", "weighted_max_window"]
 SUITE_ID = "cpu.kernels"
 
 
@@ -1703,6 +1703,12 @@ def run(args: argparse.Namespace) -> dict[str, object]:
                                    "backend and HNW_CUSTOM_OPS_FALLBACK=cpu")
 
         registry["sky_window_stack_cpu"] = bench_sky_stack
+    if requested_cases and "weighted_max_window" in requested_cases:
+        from hoshicore.ops.timelapse_ops import WeightedSlidingWindowMaxOp
+        from hoshicore.ops.weight_generator import generate_weight
+
+        fades = generate_weight(len(frames), .3, .3)
+        registry["weighted_max_window"] = lambda: WeightedSlidingWindowMaxOp._weighted_max(frames, fades)
 
     ground_median = any(case in GROUND_MEDIAN_CASES for case in requested_cases or ())
     if ground_median or (requested_cases and "median5_rgb_u16" in requested_cases):

@@ -342,7 +342,12 @@ class WeightedSlidingWindowMaxOp(BaseOp):
         # so newest frame always gets weights[n-1]
         w = weights[n - k:]
 
-        result = frames[0].astype(np.float32) * w[0]
+        first = frames[0]
+        if (first.dtype in (np.uint8, np.uint16) and first.ndim in (2, 3) and first.size
+                and all(f.dtype == first.dtype and f.shape == first.shape for f in frames)):
+            return _weighted_max_integer(frames, w)
+
+        result = first.astype(np.float32) * w[0]
         for i in range(1, k):
             weighted = frames[i].astype(np.float32) * w[i]
             np.maximum(result, weighted, out=result)
@@ -354,3 +359,33 @@ class WeightedSlidingWindowMaxOp(BaseOp):
             np.rint(result, out=result)
             return result.astype(dtype)
         return result
+
+
+def _weighted_max_integer(frames: list[np.ndarray], weights: np.ndarray) -> np.ndarray:
+    """Reduce unit weights at source depth and reuse two float32 tiles for the fades."""
+    unit = [f for f, w in zip(frames, weights, strict=True) if w == 1]
+    fades = [(f, w) for f, w in zip(frames, weights, strict=True) if w != 1]
+    out = np.empty_like(frames[0], order="C")
+    # Group about 64K samples, with at least four rows for wide sensors.
+    rows = max(4, 65536 // out[0].size)
+    best = np.empty(out[:rows].shape, np.float32) if fades else None
+    scratch = np.empty_like(best) if fades else None
+    for start in range(0, len(out), rows):
+        part = slice(start, start + rows)
+        dst = out[part]
+        if unit:
+            dst[:] = unit[0][part]
+            for frame in unit[1:]:
+                np.maximum(dst, frame[part], out=dst)
+        else:
+            dst.fill(0)
+        if fades:
+            tile = best[:len(dst)]
+            temp = scratch[:len(dst)]
+            tile[:] = dst
+            for frame, weight in fades:
+                np.multiply(frame[part], weight, dtype=np.float32, out=temp)
+                np.maximum(tile, temp, out=tile)
+            np.rint(tile, out=tile)
+            dst[:] = tile
+    return out

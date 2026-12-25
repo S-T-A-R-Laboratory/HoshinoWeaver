@@ -418,6 +418,26 @@ def _naive_weighted_max(
 
 class TestWeightedSlidingWindowMaxBasic:
     @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+    @pytest.mark.parametrize("fin,fout", [(0., 0.), (.3, 0.), (0., .5), (.25, .25), (.5, .5)])
+    async def test_integer_tiles_match_float_reference(self, dtype, fin, fout):
+        rng = np.random.default_rng(125)
+        frames = list(rng.integers(0, np.iinfo(dtype).max + 1, (33, 5, 7, 3), dtype=dtype))
+        actual = await _run_weighted_op(frames, 32, fin, fout)
+        expected = _naive_weighted_max(frames, 32, fin, fout)
+        for got, ref in zip(actual, expected, strict=True):
+            np.testing.assert_array_equal(got, np.rint(ref).astype(dtype), strict=True)
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+    async def test_partial_last_tile_read_only_strides(self, dtype):
+        rng = np.random.default_rng(126)
+        source = rng.integers(0, np.iinfo(dtype).max + 1, (4, 11, 6000, 3), dtype=dtype)
+        source.flags.writeable = False
+        frames = list(source[:, :, ::-1])
+        actual = WeightedSlidingWindowMaxOp._weighted_max(frames, generate_weight(4, .25, .25))
+        expected = _naive_weighted_max(frames, 4, .25, .25)[-1]
+        np.testing.assert_array_equal(actual, np.rint(expected).astype(dtype), strict=True)
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
     async def test_integer_fade_rounds_once_to_input_depth(self, dtype):
         # A two-frame fade-in gives the older frame weight 0.01.
         first = np.array([[50, 150, 250, 0]], dtype=dtype)
