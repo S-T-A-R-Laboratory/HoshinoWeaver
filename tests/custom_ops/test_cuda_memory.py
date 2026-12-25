@@ -696,6 +696,27 @@ class TestCudaMemoryEstimate(unittest.TestCase):
 
         native.assert_not_called()
 
+    def test_cuda_allocation_failure_does_not_poison_next_launch(self) -> None:
+        module, error = cuda_memory.load_compiled_module()
+        if module is None or not build_info().get("cuda"):
+            self.skipTest(error or "CUDA backend is not built")
+        info = module.cuda_memory_info()
+        if not info.get("available"):
+            self.skipTest(info.get("reason", "CUDA runtime unavailable"))
+
+        self.addCleanup(module.clear_cuda_host_io_cache)
+        kernel = module.sigma_clip_rgb_window_cuda
+        small = np.full((2, 5, 3), 17, np.uint16)
+        np.testing.assert_array_equal(kernel((small,), None, 1., 1., 1), small)
+
+        # Reuse one host frame to request a device stack larger than total VRAM.
+        # Call the binding directly so admission and CPU fallback cannot mask it.
+        frame = np.zeros((1024, 1024, 3), np.uint16)
+        count = info["total_bytes"] // frame.nbytes + 1
+        with self.assertRaises(module.CudaResourceExhaustedError):
+            kernel((frame,) * count, None, 1., 1., 1)
+        np.testing.assert_array_equal(kernel((small,), None, 1., 1., 1), small)
+
     def test_matching_estimate_matches_workspace_high_water(self) -> None:
         if not build_info().get("cuda"):
             self.skipTest("CUDA matching backend is not built")

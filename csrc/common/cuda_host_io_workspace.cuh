@@ -452,6 +452,11 @@ private:
         active_ = false;
         finish_cuda_memory_measurement();
         clear();
+        // Allocation failures are already reported by the exception. Do not let
+        // the next launch on this host thread see the same failure a second time.
+        if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+        }
     }
 
     CudaStream stream_;

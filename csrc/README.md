@@ -424,6 +424,10 @@ admission 拒绝与实际 `cudaMalloc` OOM 都使用类型化
 `CudaRuntimeUnavailableError`。普通 OOM 字符串、invalid pointer、launch failure
 等非类型化错误不会被静默 fallback。
 
+原生显存分配失败后，工作区在异常清理时检查当前线程的 CUDA 错误状态。
+若仍为 `cudaErrorMemoryAllocation`，则清除这条已由异常报告的错误，避免下次
+内核启动时重复触发回退。原始异常照常向上传播。
+
 新增 `cuda_host_io` candidate 时必须提供由 wrapper/planner 实际消费的
 `memory_model`。registry 会把声明的类别解析到 `cuda_memory.py` 的 logical-op
 model；non-chunk wrapper 统一经 `cuda_memory_estimate()` 获取 estimator，chunk
