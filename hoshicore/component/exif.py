@@ -3,6 +3,7 @@ EXIF 元数据读写
 """
 from dataclasses import dataclass
 from typing import Optional
+import zlib
 
 import pyexiv2
 from loguru import logger
@@ -126,6 +127,28 @@ def read_exif_data(fname: str):
         return None
 
 
+def _name_png_icc(data: bytes) -> bytes:
+    """Give an unnamed pyexiv2 iCCP chunk a keyword that libpng accepts."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return data
+    pos = 8
+    while pos + 12 <= len(data):
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        end = pos + 12 + size
+        if end > len(data) or kind in (b"IDAT", b"IEND"):
+            break
+        if kind == b"iCCP":
+            if size < 3 or data[pos + 8] != 0:
+                break
+            chunk = kind + b"ICC Profile" + data[pos + 8:end - 4]
+            crc = zlib.crc32(chunk).to_bytes(4, "big")
+            return b"".join((data[:pos], (len(chunk) - 4).to_bytes(4, "big"),
+                             chunk, crc, memoryview(data)[end:]))
+        pos = end
+    return data
+
+
 def encode_exif_data(buf: NDArray,
                      exifdata: ExifData,
                      skip_blacklist: bool = True) -> bytes:
@@ -150,7 +173,8 @@ def encode_exif_data(buf: NDArray,
             image_data.modify_icc(colorprofile)
         if exif is not None and len(exif) > 0:
             image_data.modify_exif(exif)
-        return image_data.get_bytes()
+        encoded = image_data.get_bytes()
+    return _name_png_icc(encoded)
 
 
 def get_color_profile(color_bstring):
