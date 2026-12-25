@@ -11,7 +11,7 @@ import numpy as np
 from loguru import logger
 
 from .._custom_op import (masked_median, masked_median_frames, rolling_mean_update,
-                          select_masked_mean_window, sigma_clip_window)
+                          select_masked_mean_window, sigma_clip_window, try_remap_rgb_window)
 from ..component.data_container import DTYPE_UPSCALE_MAP, FloatImage
 from ..component.merger import MaxMerger, MeanMerger
 from ..component.norma.bundle import (BAAlignmentPlan, BundleAdjustmentError,
@@ -26,6 +26,7 @@ from ..component.norma.frame_align import (CameraInitializationPolicy,
                                            prepare_spatial_mask,
                                            remap_image_with_mask)
 from ..component.norma.geometry_view import StarDetectionCache
+from ..component.norma.types import CameraModel, FisheyeCameraModel
 from ..component.norma.wavelet_recovery import (
     RECOVERY_PROBE_FRAMES, select_wavelet_recovery)
 from ..component.norma.intrinsics_from_exif import lens_type_from_exif
@@ -117,7 +118,7 @@ def _append_validity_channel(image: np.ndarray, validity: np.ndarray | None) -> 
 
 
 # Bound temporary stack storage even when a much larger window is configured.
-_MAX_STACKED_MEAN_FRAMES = 9
+_MAX_NATIVE_WINDOW_FRAMES = 9
 
 
 def _mean_bundle_window(
@@ -130,7 +131,7 @@ def _mean_bundle_window(
 ) -> np.ndarray:
     """Remap one window and merge only fully supported samples."""
     center = images[spec.center_index]
-    if (camera is not None and 0 < len(spec.sources) <= _MAX_STACKED_MEAN_FRAMES
+    if (camera is not None and 0 < len(spec.sources) <= _MAX_NATIVE_WINDOW_FRAMES
             and _can_pack_rgb(center) and center.dtype in (np.uint8, np.uint16)
             and all(images[src.index].shape == center.shape and images[src.index].dtype == center.dtype
                     for src in spec.sources)):
@@ -232,6 +233,17 @@ def _collect_bundle_window_stack(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Materialize one reducer-local stack for non-streaming algorithms."""
     center = images[spec.center_index]
+    # Custom cameras and other geometries retain their own projection method.
+    if (type(camera) in (CameraModel, FisheyeCameraModel)
+            and 1 < len(spec.sources) <= _MAX_NATIVE_WINDOW_FRAMES
+            and output_size == (center.shape[1], center.shape[0]) and 0 < map_scale <= 1):
+        indices = tuple(source.index for source in spec.sources)
+        native = try_remap_rgb_window(
+            tuple(images[i] for i in indices), indices.index(spec.center_index),
+            tuple(source.rotation_center_to_source for source in spec.sources),
+            participation_mask, camera.K, camera.remap_projection, camera.remap_dist_coeffs)
+        if native is not None:
+            return native
     stack = np.empty((len(spec.sources), *center.shape), dtype=center.dtype)
     masks = np.empty((len(spec.sources), *center.shape[:2]), dtype=np.uint8)
     for position, (_, valid) in enumerate(_iter_bundle_window_samples(
@@ -1052,7 +1064,7 @@ class BundleWindowMeanStackOp(_BundleWindowStackOp):
         window_size = int(configs.get("window_size", 5))
         source_bytes = max(1, int(dtype_bytes or 2))
         # A short window can also occur at the edge of a longer sequence.
-        stacked = min(window_size, _MAX_STACKED_MEAN_FRAMES) * (1 + 1 / (3 * source_bytes))
+        stacked = min(window_size, _MAX_NATIVE_WINDOW_FRAMES) * (1 + 1 / (3 * source_bytes))
         work_multiplier = 3 + max(16 / source_bytes, stacked)
         return (int((window_size + work_multiplier) * frame_bytes), 0)
 

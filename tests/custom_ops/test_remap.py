@@ -178,6 +178,42 @@ class TestCameraModelRemapCustomOp(unittest.TestCase):
         remap_ops._load_compiled_module_result.cache_clear()
         remap_ops._select_camera_model_remap_backend.cache_clear()
 
+    def test_rgb_window_respects_backend_layout_and_missing_symbol(self):
+        frame = np.zeros((7, 9, 3), np.uint16)
+        args = (0, (np.eye(3), np.eye(3)), None, np.eye(3), "perspective", None)
+        kernel = mock.Mock(side_effect=RuntimeError("kernel error"))
+        module = mock.Mock(camera_model_remap_window_cpu=kernel)
+        with mock.patch.object(remap_ops, "_select_camera_model_remap_backend") as select, \
+                mock.patch.object(remap_ops, "_load_compiled_module_result") as load:
+            for backend in ("cuda", "numpy"):
+                select.return_value = backend, None
+                self.assertIsNone(remap_ops.try_remap_rgb_window((frame, frame), *args))
+            load.assert_not_called()
+            select.return_value = "cpu", None
+            for missing in (None, object()):
+                load.return_value = missing, None
+                self.assertIsNone(remap_ops.try_remap_rgb_window((frame, frame), *args))
+            load.return_value = module, None
+            for other in (frame[:, ::-1], frame.astype(np.float32), frame[..., 0]):
+                self.assertIsNone(remap_ops.try_remap_rgb_window((other, other), *args))
+            kernel.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "kernel error"):
+                remap_ops.try_remap_rgb_window((frame, frame), *args)
+
+    def test_rgb_window_rounds_coverage_before_testing_border(self):
+        module, _ = remap_ops._load_compiled_module_result()
+        if not hasattr(module, "camera_model_remap_window_cpu"):
+            self.skipTest("CPU window remap is not built")
+        tiny, large = np.eye(3), np.eye(3)
+        tiny[0, 2], large[0, 2] = -1e-6, -.25
+        for dtype in (np.uint8, np.uint16):
+            frame = np.full((5, 6, 3), 42, dtype)
+            with mock.patch.object(remap_ops, "_fallback_preference", return_value="cpu"):
+                stack, valid = remap_ops.try_remap_rgb_window(
+                    (frame,) * 3, 0, (np.eye(3), tiny, large), None, np.eye(3), "perspective", None)
+            np.testing.assert_array_equal(valid[:, 0, 0], [1, 1, 0])
+            np.testing.assert_array_equal(stack[:, 0, 0, 0], [42, 42, 0])
+
     def test_camera_model_remap_matches_numpy(self) -> None:
         image = np.linspace(0.0, 1.0, num=4 * 5 * 3, dtype=np.float32).reshape(4, 5, 3)
         pitch = np.deg2rad(1.5)

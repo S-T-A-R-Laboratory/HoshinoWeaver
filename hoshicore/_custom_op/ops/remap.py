@@ -565,6 +565,39 @@ def _camera_model_remap_backend(
     )
 
 
+def try_remap_rgb_window(
+    frames: tuple[np.ndarray, ...], center: int, rotations: tuple[np.ndarray, ...],
+    mask: np.ndarray | None, intrinsics: np.ndarray, projection: str,
+    dist_coeffs: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Use shared rays only when the existing camera remap dispatch selects CPU."""
+    if not 1 < len(frames) <= 9:
+        return None
+    backend, _ = _select_camera_model_remap_backend(_fallback_preference())
+    if backend != "cpu":
+        return None
+    module, _ = _load_compiled_module_result()
+    kernel = getattr(module, "camera_model_remap_window_cpu", None)
+    if not callable(kernel):
+        return None
+    first = frames[0]
+    if (first.ndim != 3 or first.shape[2] != 3 or first.dtype not in (np.uint8, np.uint16)
+            or not first.size or any(f.shape != first.shape or f.dtype != first.dtype
+                                    or not f.flags.c_contiguous or not f.flags.aligned for f in frames)):
+        return None
+    if mask is not None:
+        if mask.dtype != np.bool_ or mask.shape != first.shape[:2]:
+            return None
+        mask = np.ascontiguousarray(mask).view(np.uint8)
+    name, projection_id = _validate_projection(projection, "projection")
+    coeffs = _validate_dist_coeffs(dist_coeffs, "dist_coeffs", name)
+    matrices = np.stack([_validate_rotation(r) for r in rotations])
+    _apply_compiled_threads("camera_model_remap", first)
+    _debug_log(f"camera_model_remap: shared CPU rays for {len(frames)} RGB frames")
+    return kernel(frames, center, matrices, mask, intrinsics[0, 0], intrinsics[1, 1],
+                  intrinsics[0, 2], intrinsics[1, 2], coeffs, projection_id)
+
+
 def camera_model_remap(
     *,
     image: np.ndarray,

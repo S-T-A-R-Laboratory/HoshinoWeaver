@@ -214,7 +214,8 @@ GROUND_MEDIAN_CASES = ("median5_ground", "median5_ground_stacked")
 GROUND_SIGMA_CASES = ("sigma_clip_ground", "sigma_clip_ground_stacked", "sigma_clip_ground_tight")
 TIGHT_WINDOW_SIGMA = 1.4
 CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES, "mean_ground_rolling",
-              "sigma_clip_window_rgb_compiled", *GROUND_SIGMA_CASES]
+              "sigma_clip_window_rgb_compiled", *GROUND_SIGMA_CASES,
+              "sky_window_stack_cpu"]
 SUITE_ID = "cpu.kernels"
 
 
@@ -1679,6 +1680,29 @@ def run(args: argparse.Namespace) -> dict[str, object]:
                 rgb_stack, mask=channel_masks, channels=3, skip_zero_rgb=False,
             )
         )
+
+    if requested_cases and "sky_window_stack_cpu" in requested_cases:
+        from hoshicore._custom_op import try_remap_rgb_window
+        from hoshicore.component.norma.types import CameraModel, Distortion, Intrinsics
+
+        if (not 2 <= len(frames) <= 9 or frames[0].dtype not in (np.uint8, np.uint16)
+                or frames[0].ndim != 3 or frames[0].shape[2] != 3):
+            raise ValueError("sky_window_stack_cpu requires 2-9 uint8/uint16 RGB frames")
+        h, w = frames[0].shape[:2]
+        camera = CameraModel(Intrinsics(20., 36., 24., w, h), Distortion(k1=-.04, k2=.008))
+        center = len(frames) // 2
+        step = np.array([.001, .003, -.006])
+        rotations = tuple(cv2.Rodrigues(step * (i - center))[0] for i in range(len(frames)))
+        sky_frames = tuple(frames)
+        sky_mask = get_spatial_mask() if args.mask_density < 1 else None
+
+        def bench_sky_stack():
+            if try_remap_rgb_window(sky_frames, center, rotations, sky_mask, camera.K,
+                                    camera.remap_projection, camera.remap_dist_coeffs) is None:
+                raise RuntimeError("sky_window_stack_cpu requires the compiled CPU remap "
+                                   "backend and HNW_CUSTOM_OPS_FALLBACK=cpu")
+
+        registry["sky_window_stack_cpu"] = bench_sky_stack
 
     ground_median = any(case in GROUND_MEDIAN_CASES for case in requested_cases or ())
     if ground_median or (requested_cases and "median5_rgb_u16" in requested_cases):

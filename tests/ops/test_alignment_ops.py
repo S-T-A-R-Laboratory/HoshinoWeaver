@@ -10,7 +10,7 @@ import hoshicore.ops.bundle_ops as bundle_ops
 from hoshicore.component.norma.bundle import (BAAlignmentPlan, FrameAlignment,
                                                FrameAlignmentStatus)
 from hoshicore.component.norma.bundle_window import (
-    build_bundle_window_schedule,
+    BundleWindowSource, BundleWindowSpec, build_bundle_window_schedule,
 )
 from hoshicore.component.norma.types import CameraModel, Distortion, Intrinsics
 from hoshicore.component.queue import StreamExhausted
@@ -839,6 +839,79 @@ def test_sky_mean_bounded_stack_matches_streaming(monkeypatch, dtype, n, masked)
     np.testing.assert_array_equal(actual[0, 0], 0)
     if masked:
         np.testing.assert_array_equal(actual[~mask], 0)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+@pytest.mark.parametrize("n,center,lens", [(1, 0, "plain"), (3, 0, "plain"), (5, 2, "distorted"),
+                                          (9, 8, "fisheye"), (11, 5, "distorted")])
+@pytest.mark.parametrize("masked", [False, True])
+def test_sky_shared_rays_match_per_frame_rgba(monkeypatch, dtype, n, center, lens, masked):
+    from hoshicore._custom_op import _dispatch
+    from hoshicore.component.norma.types import FisheyeCameraModel, FisheyeDistortion
+
+    module, _ = _dispatch.load_compiled_module()
+    if not hasattr(module, "camera_model_remap_window_cpu"):
+        pytest.skip("CPU window remap is not built")
+    monkeypatch.setattr(_dispatch, "_backend_preference_override", "cpu")
+    h, w = 17, 23
+    intrinsics = Intrinsics(20., 36., 24., w, h)
+    if lens == "fisheye":
+        camera = FisheyeCameraModel(intrinsics, FisheyeDistortion(.02, -.002, .0001, 0.))
+    else:
+        camera = CameraModel(intrinsics, Distortion(k1=-.04 if lens == "distorted" else 0.))
+    rng = np.random.default_rng(731)
+    images = {i: rng.integers(0, np.iinfo(dtype).max + 1, (h, w, 3), dtype=dtype)
+              for i in range(n)}
+    for image in images.values():
+        image.flags.writeable = False
+    mask = (rng.random((h, w)) > .2)[:, ::-1] if masked else None
+    sources = []
+    for i in range(n):
+        angle = (i - center) * .14
+        c, s = np.cos(angle), np.sin(angle)
+        sources.append(BundleWindowSource(i, np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])))
+    args = camera, BundleWindowSpec(center, tuple(sources)), images, (w, h), .5, mask
+
+    def reductions():
+        return (bundle_ops._mean_bundle_window(*args), bundle_ops._median_bundle_window(*args),
+                bundle_ops._sigma_clip_bundle_window(*args[:-1], 1.4, 1.4, 5, mask))
+
+    with monkeypatch.context() as fallback:
+        fallback.setattr(bundle_ops, "try_remap_rgb_window", lambda *args: None)
+        expected, coverage = bundle_ops._collect_bundle_window_stack(*args)
+        reference = reductions()
+    per_frame = Mock(wraps=bundle_ops._iter_bundle_window_samples)
+    monkeypatch.setattr(bundle_ops, "_iter_bundle_window_samples", per_frame)
+    stack, valid = bundle_ops._collect_bundle_window_stack(*args)
+    assert per_frame.called == (n in (1, 11))
+    np.testing.assert_array_equal(valid, coverage, strict=True)
+    np.testing.assert_array_equal(stack[valid != 0], expected[coverage != 0], strict=True)
+    np.testing.assert_array_equal(stack[center], images[center], strict=True)
+    if not per_frame.called:
+        skipped = valid == 0
+        skipped[center] = False
+        np.testing.assert_array_equal(stack[skipped], 0)
+    for actual, ref in zip(reductions(), reference, strict=True):
+        np.testing.assert_array_equal(actual, ref, strict=True)
+
+
+def test_sky_camera_subclass_keeps_custom_projection(monkeypatch):
+    class MirroredCamera(CameraModel):
+        def project_image_from_camera(self, camera, img, output_size, **kwargs):
+            return img[:, ::-1].copy()
+
+    camera = MirroredCamera(Intrinsics(20., 36., 24., 12, 8), Distortion())
+    spec = build_bundle_window_schedule(_plan(camera, (_frame(0), _frame(1))), 3).windows[0]
+    images = {i: np.arange(8 * 12 * 3, dtype=np.uint16).reshape(8, 12, 3) + i for i in range(2)}
+    shared = Mock(return_value=None)
+    monkeypatch.setattr(bundle_ops, "try_remap_rgb_window", shared)
+
+    stack, valid = bundle_ops._collect_bundle_window_stack(camera, spec, images, (12, 8), .5)
+
+    shared.assert_not_called()
+    np.testing.assert_array_equal(stack[0], images[0])
+    np.testing.assert_array_equal(stack[1], images[1][:, ::-1])
+    np.testing.assert_array_equal(valid, 1)
 
 
 def test_sky_mean_missing_native_streams_without_stacking(monkeypatch):

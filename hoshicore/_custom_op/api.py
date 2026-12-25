@@ -40,7 +40,7 @@ from hoshicore._custom_op.ops.noise import (
     noise_equalization_params,
     noise_fill_local_mean,
 )
-from hoshicore._custom_op.ops.remap import camera_model_remap
+from hoshicore._custom_op.ops.remap import camera_model_remap, try_remap_rgb_window
 from hoshicore._custom_op.ops.sigma_clip import (
     sigma_clip_iterative_chunk,
     sigma_clip_fused_chunk,
@@ -62,6 +62,7 @@ __all__ = [
     "calibration_divide",
     "calibration_subtract",
     "camera_model_remap",
+    "try_remap_rgb_window",
     "custom_ops_available",
     "equalize_noise_correct",
     "asterism_anchor_votes",

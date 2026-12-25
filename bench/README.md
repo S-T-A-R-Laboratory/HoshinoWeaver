@@ -213,6 +213,9 @@ synthetic starfield。
   用 `--cases mean_ground_rolling --frames 6` 测五帧地景均值。每轮在两个相邻窗口
   之间往返，移出一帧、移入一帧并生成带掩码的结果，初始化累加器不计时。
   分别用 `HNW_CUSTOM_OPS_FALLBACK=numpy` 和带新扩展的 `cpu` 对照。
+  设置 `HNW_CUSTOM_OPS_FALLBACK=cpu` 后，用 `--cases sky_window_stack_cpu --frames 5`
+  测带畸变透视相机的共享射线重映射，包含图像堆叠和掩码生成，不含后续归约。
+  支持 2–9 帧 uint8 或 uint16 RGB，`--mask-density 1` 表示不传掩码。
   `sigma_clip_window_rgb_compiled` 对窗口中央的 `--chunk-rows` 行执行带掩码
   的 CPU Sigma Clip，三个通道共享空间掩码，保留有效的黑色像素。
   设置 `HNW_CUSTOM_OPS_FALLBACK=cpu` 后，用

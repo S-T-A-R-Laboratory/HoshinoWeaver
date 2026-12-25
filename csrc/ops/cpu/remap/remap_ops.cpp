@@ -3,6 +3,7 @@
 #include "common/camera_model_math.h"
 #include "common/compat.h"
 #include "common/cpu_compat.h"
+#include "common/rgb_window.h"
 
 #include <pybind11/numpy.h>
 
@@ -110,11 +111,99 @@ inline T interpolate_opencv5(const float p00, const float p01, const float p10, 
         hnw::camera::bilinear_interpolate_table(p00, p01, p10, p11, frac_x, frac_y));
 }
 
-inline ssize_t source_offset(const int y, const int x, const int src_width, const int channels,
+inline ssize_t source_offset(const int y, const int x, const ssize_t src_width, const int channels,
                              const int c) {
     return (static_cast<ssize_t>(y) * static_cast<ssize_t>(src_width) + static_cast<ssize_t>(x)) *
                static_cast<ssize_t>(channels) +
            static_cast<ssize_t>(c);
+}
+
+struct SamplePoint {
+    int x, y;
+    float dx, dy;
+};
+
+inline bool map_ray(double rx, double ry, double rz, const double* r, int projection, bool has_dist,
+                    const double* coeffs, double fx, double fy, double cx, double cy, int width,
+                    int height, SamplePoint& point) {
+    const double x = r[0] * rx + r[1] * ry + r[2] * rz;
+    const double y = r[3] * rx + r[4] * ry + r[5] * rz;
+    const double z = r[6] * rx + r[7] * ry + r[8] * rz;
+    double u, v;
+    if (!hnw::camera::project(x, y, z, projection, has_dist, coeffs, &u, &v))
+        return false;
+    const double src_x = fx * u + cx, src_y = fy * v + cy;
+    if (!std::isfinite(src_x) || !std::isfinite(src_y))
+        return false;
+    const float sx = static_cast<float>(src_x), sy = static_cast<float>(src_y);
+    if (!(sx > -1.f && sx < width && sy > -1.f && sy < height))
+        return false;
+    point.x = static_cast<int>(std::floor(sx));
+    point.y = static_cast<int>(std::floor(sy));
+    point.dx = sx - point.x;
+    point.dy = sy - point.y;
+    return true;
+}
+
+// C1/C3/C4 use exact interpolation. Keep the legacy lookup table for other layouts.
+template <typename T>
+inline void sample_channels(const T* image, T* out, const SamplePoint& point, ssize_t src_width,
+                            ssize_t src_height, int channels, bool exact_linear) {
+    const int x0 = point.x, y0 = point.y, x1 = x0 + 1, y1 = y0 + 1;
+    const float dx = point.dx, dy = point.dy;
+    const ssize_t src_row_stride = src_width * channels;
+    if (x0 >= 0 && x1 < src_width && y0 >= 0 && y1 < src_height) {
+        const ssize_t base00 = static_cast<ssize_t>(y0) * src_row_stride +
+                               static_cast<ssize_t>(x0) * static_cast<ssize_t>(channels);
+        const ssize_t base01 = base00 + static_cast<ssize_t>(channels);
+        const ssize_t base10 = base00 + src_row_stride;
+        const ssize_t base11 = base10 + static_cast<ssize_t>(channels);
+        for (int c = 0; c < channels; ++c) {
+            out[c] = interpolate_opencv5<T>(
+                static_cast<float>(image[base00 + c]), static_cast<float>(image[base01 + c]),
+                static_cast<float>(image[base10 + c]), static_cast<float>(image[base11 + c]), dx,
+                dy, exact_linear);
+        }
+        return;
+    }
+
+    for (int c = 0; c < channels; ++c) {
+        float p00 = 0.0F;
+        float p01 = 0.0F;
+        float p10 = 0.0F;
+        float p11 = 0.0F;
+        if (x0 >= 0 && x0 < src_width && y0 >= 0 && y0 < src_height) {
+            p00 = static_cast<float>(image[source_offset(y0, x0, src_width, channels, c)]);
+        }
+        if (x1 >= 0 && x1 < src_width && y0 >= 0 && y0 < src_height) {
+            p01 = static_cast<float>(image[source_offset(y0, x1, src_width, channels, c)]);
+        }
+        if (x0 >= 0 && x0 < src_width && y1 >= 0 && y1 < src_height) {
+            p10 = static_cast<float>(image[source_offset(y1, x0, src_width, channels, c)]);
+        }
+        if (x1 >= 0 && x1 < src_width && y1 >= 0 && y1 < src_height) {
+            p11 = static_cast<float>(image[source_offset(y1, x1, src_width, channels, c)]);
+        }
+        out[c] = interpolate_opencv5<T>(p00, p01, p10, p11, dx, dy, exact_linear);
+    }
+}
+
+template <typename T>
+inline bool full_coverage(const SamplePoint& point, const uint8_t* mask, ssize_t width,
+                          ssize_t height) {
+    const auto x = point.x, y = point.y;
+    if (!mask && x >= 0 && y >= 0 && x + 1 < width && y + 1 < height)
+        return true;
+    constexpr T opaque = std::numeric_limits<T>::max();
+    const auto alpha = [&](int col, int row) {
+        return col >= 0 && row >= 0 && col < width && row < height &&
+                       (!mask || mask[row * width + col])
+                   ? static_cast<float>(opaque)
+                   : 0.0F;
+    };
+    // Match the rounded alpha in a remapped RGBA frame, including subpixel borders.
+    return interpolate_opencv5<T>(alpha(x, y), alpha(x + 1, y), alpha(x, y + 1),
+                                  alpha(x + 1, y + 1), point.dx, point.dy, true) == opaque;
 }
 
 template <typename T>
@@ -126,19 +215,9 @@ void camera_model_remap_cpu_kernel(
     const double* HNW_RESTRICT rotation_dst_to_src, const int src_projection,
     const bool src_has_dist, const double* HNW_RESTRICT src_dist_coeffs, const int dst_projection,
     const bool dst_has_dist, const double* HNW_RESTRICT dst_dist_coeffs) {
-    const double r00 = rotation_dst_to_src[0];
-    const double r01 = rotation_dst_to_src[1];
-    const double r02 = rotation_dst_to_src[2];
-    const double r10 = rotation_dst_to_src[3];
-    const double r11 = rotation_dst_to_src[4];
-    const double r12 = rotation_dst_to_src[5];
-    const double r20 = rotation_dst_to_src[6];
-    const double r21 = rotation_dst_to_src[7];
-    const double r22 = rotation_dst_to_src[8];
     const double inv_fx_dst = 1.0 / fx_dst;
     const double inv_fy_dst = 1.0 / fy_dst;
     const bool exact_linear = hnw::camera::remap_uses_exact_linear(channels);
-    const ssize_t src_row_stride = static_cast<ssize_t>(src_width) * static_cast<ssize_t>(channels);
     const ssize_t out_row_stride = static_cast<ssize_t>(out_width) * static_cast<ssize_t>(channels);
 
 #if defined(_OPENMP)
@@ -155,83 +234,15 @@ void camera_model_remap_cpu_kernel(
             hnw::camera::unproject(xd, yd, dst_projection, dst_has_dist, dst_dist_coeffs, &ray_x,
                                    &ray_y, &ray_z);
 
-            const double proj_x = r00 * ray_x + r01 * ray_y + r02 * ray_z;
-            const double proj_y = r10 * ray_x + r11 * ray_y + r12 * ray_z;
-            const double proj_z = r20 * ray_x + r21 * ray_y + r22 * ray_z;
-            const ssize_t out_base =
-                out_row_base + static_cast<ssize_t>(col) * static_cast<ssize_t>(channels);
-            double src_x_norm = 0.0;
-            double src_y_norm = 0.0;
-            if (!hnw::camera::project(proj_x, proj_y, proj_z, src_projection, src_has_dist,
-                                      src_dist_coeffs, &src_x_norm, &src_y_norm)) {
-                for (int c = 0; c < channels; ++c) {
-                    out[out_base + c] = static_cast<T>(0);
-                }
-                continue;
-            }
-
-            const double src_x = fx_src * src_x_norm + cx_src;
-            const double src_y = fy_src * src_y_norm + cy_src;
-            if (!std::isfinite(src_x) || !std::isfinite(src_y)) {
-                for (int c = 0; c < channels; ++c) {
-                    out[out_base + c] = static_cast<T>(0);
-                }
-                continue;
-            }
-
-            // OpenCV 5 uses exact float interpolation for C1/C3/C4. Other channel counts retain
-            // the legacy 1/32 lookup-table path.
-            const float src_x_map = static_cast<float>(src_x);
-            const float src_y_map = static_cast<float>(src_y);
-            if (!(src_x_map > -1.0F && src_x_map < src_width && src_y_map > -1.0F &&
-                  src_y_map < src_height)) {
-                for (int c = 0; c < channels; ++c) {
-                    out[out_base + c] = static_cast<T>(0);
-                }
-                continue;
-            }
-            const int x0 = static_cast<int>(std::floor(src_x_map));
-            const int y0 = static_cast<int>(std::floor(src_y_map));
-            const int x1 = x0 + 1;
-            const int y1 = y0 + 1;
-            const float dx = src_x_map - static_cast<float>(x0);
-            const float dy = src_y_map - static_cast<float>(y0);
-
-            if (x0 >= 0 && x1 < src_width && y0 >= 0 && y1 < src_height) {
-                const ssize_t base00 = static_cast<ssize_t>(y0) * src_row_stride +
-                                       static_cast<ssize_t>(x0) * static_cast<ssize_t>(channels);
-                const ssize_t base01 = base00 + static_cast<ssize_t>(channels);
-                const ssize_t base10 = base00 + src_row_stride;
-                const ssize_t base11 = base10 + static_cast<ssize_t>(channels);
-                for (int c = 0; c < channels; ++c) {
-                    out[out_base + c] = interpolate_opencv5<T>(
-                        static_cast<float>(image[base00 + c]),
-                        static_cast<float>(image[base01 + c]),
-                        static_cast<float>(image[base10 + c]),
-                        static_cast<float>(image[base11 + c]), dx, dy, exact_linear);
-                }
-                continue;
-            }
-
-            for (int c = 0; c < channels; ++c) {
-                float p00 = 0.0F;
-                float p01 = 0.0F;
-                float p10 = 0.0F;
-                float p11 = 0.0F;
-                if (x0 >= 0 && x0 < src_width && y0 >= 0 && y0 < src_height) {
-                    p00 = static_cast<float>(image[source_offset(y0, x0, src_width, channels, c)]);
-                }
-                if (x1 >= 0 && x1 < src_width && y0 >= 0 && y0 < src_height) {
-                    p01 = static_cast<float>(image[source_offset(y0, x1, src_width, channels, c)]);
-                }
-                if (x0 >= 0 && x0 < src_width && y1 >= 0 && y1 < src_height) {
-                    p10 = static_cast<float>(image[source_offset(y1, x0, src_width, channels, c)]);
-                }
-                if (x1 >= 0 && x1 < src_width && y1 >= 0 && y1 < src_height) {
-                    p11 = static_cast<float>(image[source_offset(y1, x1, src_width, channels, c)]);
-                }
-                out[out_base + c] =
-                    interpolate_opencv5<T>(p00, p01, p10, p11, dx, dy, exact_linear);
+            const auto out_base = out_row_base + static_cast<ssize_t>(col) * channels;
+            SamplePoint point;
+            if (map_ray(ray_x, ray_y, ray_z, rotation_dst_to_src, src_projection, src_has_dist,
+                        src_dist_coeffs, fx_src, fy_src, cx_src, cy_src, src_width, src_height,
+                        point)) {
+                sample_channels(image, out + out_base, point, src_width, src_height, channels,
+                                exact_linear);
+            } else {
+                std::fill_n(out + out_base, channels, T{0});
             }
         }
     }
@@ -351,9 +362,98 @@ py::array camera_model_remap_cpu_dispatch(
                                 "dtype; expected uint8/uint16/float32");
 }
 
+template <typename T>
+py::tuple remap_rgb_window(const hnw::RgbFrames<T>& frames, ssize_t center,
+                           const py::array_t<double, py::array::c_style>& rotations,
+                           const hnw::SpatialMasks& mask, double fx, double fy, double cx,
+                           double cy, const py::object& dist, int projection) {
+    const ssize_t n = static_cast<ssize_t>(frames.size());
+    if (n < 1 || n > 9 || center < 0 || center >= n)
+        throw std::invalid_argument("RGB remap window: invalid frame count or center");
+    const auto& first = frames.front();
+    if (first.ndim() != 3 || first.size() <= 0)
+        throw std::invalid_argument("RGB remap window: expected nonempty RGB frames");
+    const auto height = first.shape(0), width = first.shape(1);
+    validate_int_bounds(height, "height");
+    validate_int_bounds(width, "width");
+    if (height > std::numeric_limits<int>::max() / width)
+        throw std::invalid_argument("RGB remap window: image too large");
+    const auto data = hnw::rgb_pointers(frames, height, width);
+    if (mask && (mask->ndim() != 2 || mask->shape(0) != height || mask->shape(1) != width))
+        throw std::invalid_argument("RGB remap window: expected (H,W) mask");
+    if (rotations.ndim() != 3 || rotations.shape(0) != n || rotations.shape(1) != 3 ||
+        rotations.shape(2) != 3 || reinterpret_cast<uintptr_t>(rotations.data()) % alignof(double))
+        throw std::invalid_argument("RGB remap window: expected (N,3,3) rotations");
+    const double* rot = rotations.data();
+    for (ssize_t i = 0; i < n * 9; ++i)
+        validate_scalar_finite(rot[i], "rotations");
+    validate_scalar_finite(fx, "fx", true);
+    validate_scalar_finite(fy, "fy", true);
+    validate_scalar_finite(cx, "cx");
+    validate_scalar_finite(cy, "cy");
+    if (!hnw::camera::valid_projection(projection))
+        throw std::invalid_argument("RGB remap window: unsupported projection");
+    bool has_dist = false;
+    const auto coeffs = parse_dist_coeffs(dist, "dist_coeffs", &has_dist);
+    const auto* roi = mask ? mask->data() : nullptr;
+    const auto pixels = height * width;
+    const double ix = 1.0 / fx, iy = 1.0 / fy;
+    py::array_t<T> stack({n, height, width, ssize_t{3}});
+    py::array_t<uint8_t> masks({n, height, width});
+    T* dst = stack.mutable_data();
+    auto* valid = masks.mutable_data();
+    {
+        py::gil_scoped_release release;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static, 4)
+#endif
+        for (ssize_t row = 0; row < height; ++row) {
+            const double yd = (row - cy) * iy;
+            for (ssize_t col = 0; col < width; ++col) {
+                const auto p = row * width + col;
+                const bool included = !roi || roi[p];
+                double rx = 0., ry = 0., rz = 0.;
+                if (included)
+                    hnw::camera::unproject((col - cx) * ix, yd, projection, has_dist, coeffs.data(),
+                                           &rx, &ry, &rz);
+                for (ssize_t f = 0; f < n; ++f) {
+                    const auto offset = f * pixels + p;
+                    T* rgb = dst + 3 * offset;
+                    if (f == center) {
+                        std::copy_n(data[f] + 3 * p, 3, rgb);
+                        valid[offset] = included;
+                        continue;
+                    }
+                    SamplePoint point;
+                    const bool covered =
+                        included &&
+                        map_ray(rx, ry, rz, rot + 9 * f, projection, has_dist, coeffs.data(), fx,
+                                fy, cx, cy, static_cast<int>(width), static_cast<int>(height),
+                                point) &&
+                        full_coverage<T>(point, roi, width, height);
+                    valid[offset] = covered;
+                    if (covered)
+                        sample_channels(data[f], rgb, point, width, height, 3, true);
+                    else
+                        std::fill_n(rgb, 3, T{0});
+                }
+            }
+        }
+    }
+    return py::make_tuple(stack, masks);
+}
+
 } // namespace
 
 void bind_remap_ops(py::module_& m) {
+    m.def("camera_model_remap_window_cpu", &remap_rgb_window<uint8_t>,
+          py::arg("frames").noconvert(), py::arg("center"), py::arg("rotations").noconvert(),
+          py::arg("mask").noconvert(), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),
+          py::arg("dist_coeffs"), py::arg("projection"));
+    m.def("camera_model_remap_window_cpu", &remap_rgb_window<uint16_t>,
+          py::arg("frames").noconvert(), py::arg("center"), py::arg("rotations").noconvert(),
+          py::arg("mask").noconvert(), py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),
+          py::arg("dist_coeffs"), py::arg("projection"));
     m.def("camera_model_remap_cpu", &camera_model_remap_cpu_dispatch, py::arg("image"),
           py::arg("out_height"), py::arg("out_width"), py::arg("fx_src"), py::arg("fy_src"),
           py::arg("cx_src"), py::arg("cy_src"), py::arg("fx_dst"), py::arg("fy_dst"),
