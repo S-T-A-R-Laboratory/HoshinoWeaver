@@ -379,9 +379,12 @@ class FFmpegVideoWriter:
             # Keep RGB channels intact and deliberately omit color metadata.
             filters = f"scale={out_w}:{out_h}:flags=lanczos,format=bgr24,setsar=1"
         else:
+            # FFmpeg 8 can lose primaries and transfer tags with output flags alone.
+            # Label the already converted frames without applying another transform.
             filters = (f"scale={out_w}:{out_h}:flags=lanczos:in_range=full:"
                        f"out_range={color_range}:out_color_matrix=bt709,"
-                       f"format={pixel_format},setsar=1")
+                       f"format={pixel_format},setsar=1,"
+                       "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709")
         command = [
             executable, "-hide_banner", "-loglevel", "error", "-y", "-f",
             "rawvideo", "-pixel_format", "bgr24", "-video_size",
