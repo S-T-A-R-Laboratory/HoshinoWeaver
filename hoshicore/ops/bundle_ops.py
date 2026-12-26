@@ -960,6 +960,16 @@ class WindowFrameFilterGateOp(FilterBaseOp):
             self.tracker.update(self.name)
 
 
+def _blend_window_images(sky: np.ndarray, ground: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Combine equal-shaped images using a prepared boolean sky mask."""
+    if (_can_pack_rgb(sky) and sky.dtype == ground.dtype and sky.dtype in (np.uint8, np.uint16)
+            and sky.flags.c_contiguous and ground.flags.c_contiguous
+            and sky.flags.aligned and ground.flags.aligned):
+        # Inputs can be shared with other consumers. The ground copy owns the output.
+        return cv2.copyTo(sky, mask.view(np.uint8), ground.copy())
+    return np.where(mask[..., None] if sky.ndim == 3 else mask, sky, ground)
+
+
 @register_op()
 class WindowFrameMaskedBlendOp(BaseOp):
     """Blend two position-preserving window streams before filtering."""
@@ -1028,9 +1038,7 @@ class WindowFrameMaskedBlendOp(BaseOp):
                             configured_mask, sky_array.shape)
                         mask_shape = sky_array.shape[:2]
                     assert runtime_mask is not None
-                    mask = (runtime_mask[..., None]
-                            if sky_array.ndim == 3 else runtime_mask)
-                    blended = np.where(mask, sky_array, ground_array)
+                    blended = _blend_window_images(sky_array, ground_array, runtime_mask)
                 image = (FloatImage(data=blended, dtype=sky.image.dtype)
                          if isinstance(sky.image, FloatImage) else blended)
                 output = dataclasses.replace(sky, image=image)

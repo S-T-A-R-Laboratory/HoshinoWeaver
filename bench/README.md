@@ -220,6 +220,10 @@ synthetic starfield。
   设置 `HNW_CUSTOM_OPS_FALLBACK=cpu` 后，用 `--cases sky_window_stack_cpu --frames 5`
   测带畸变透视相机的共享射线重映射，包含图像堆叠和掩码生成，不含后续归约。
   支持 2–9 帧 uint8 或 uint16 RGB，`--mask-density 1` 表示不传掩码。
+  用 `--cases window_blend_numpy,window_blend --frames 2 --dtype uint16` 对比天地合成。
+  两项使用相同的天空、地景和二值蒙版，计时包含输出分配，不含蒙版准备和图像导出。
+  同位深、连续且对齐的 uint8 或 uint16 RGB 输入使用 OpenCV 在地景副本上写入天空，
+  其他布局或混合位深保留 NumPy 的选择和类型转换规则。
   用 `--cases weighted_max_window --frames 30` 测一次延时星轨加权最大值归约，
   渐入和渐出比例各为 0.3，权重在计时前生成。
   `sigma_clip_window_rgb_compiled` 对窗口中央的 `--chunk-rows` 行执行带掩码

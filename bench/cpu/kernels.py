@@ -215,7 +215,8 @@ GROUND_SIGMA_CASES = ("sigma_clip_ground", "sigma_clip_ground_stacked", "sigma_c
 TIGHT_WINDOW_SIGMA = 1.4
 CASE_NAMES = [*DEFAULT_CASES, "median5_rgb_u16", *GROUND_MEDIAN_CASES, "mean_ground_rolling",
               "sigma_clip_window_rgb_compiled", *GROUND_SIGMA_CASES,
-              "sky_window_stack_cpu", "weighted_max_window", "masked_median_window"]
+              "sky_window_stack_cpu", "weighted_max_window", "masked_median_window",
+              "window_blend_numpy", "window_blend"]
 SUITE_ID = "cpu.kernels"
 
 
@@ -1680,6 +1681,17 @@ def run(args: argparse.Namespace) -> dict[str, object]:
                 rgb_stack, mask=channel_masks, channels=3, skip_zero_rgb=False,
             )
         )
+
+    if requested_cases and {"window_blend_numpy", "window_blend"}.intersection(requested_cases):
+        from hoshicore.ops.bundle_ops import _blend_window_images
+
+        if (len(frames) != 2 or frames[0].ndim != 3 or frames[0].shape[2] != 3
+                or frames[0].dtype not in (np.uint8, np.uint16)):
+            raise ValueError("window blend benchmarks require two uint8/uint16 RGB frames")
+        sky, ground = frames
+        blend_mask = get_spatial_mask()
+        registry["window_blend_numpy"] = lambda: np.where(blend_mask[..., None], sky, ground)
+        registry["window_blend"] = lambda: _blend_window_images(sky, ground, blend_mask)
 
     if requested_cases and "sky_window_stack_cpu" in requested_cases:
         from hoshicore._custom_op import try_remap_rgb_window

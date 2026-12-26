@@ -768,16 +768,18 @@ def test_window_mean_propagates_hard_mask_through_remap():
     assert camera.calls[0][2] == (8, 12, 2)
 
 
+@pytest.mark.parametrize("shape,dtype", [((2, 4), np.uint16), ((2, 4, 3), np.uint8),
+                                         ((2, 4, 3), np.uint16)])
 def test_window_frame_masked_blend_uses_center_index_and_hard_mask(
-        monkeypatch):
+        monkeypatch, shape, dtype):
     op = WindowFrameMaskedBlendOp("blend")
     op.length = 1
     op.inputs["ground"] = SimpleNamespace(active=True)
     sky = WindowFrame(
-        0, np.full((2, 4), 10, np.uint16), "sky", (0,),
+        0, np.full(shape, 10, dtype), "sky", (0,),
         WindowFrameStatus.READY)
     ground = WindowFrame(
-        0, np.full((2, 4), 20, np.uint16), None, (0,),
+        0, np.full(shape, 20, dtype), None, (0,),
         WindowFrameStatus.READY)
 
     async def ready(value):
@@ -789,15 +791,56 @@ def test_window_frame_masked_blend_uses_center_index_and_hard_mask(
     monkeypatch.setattr(
         op, "_broadcast_outputs", lambda result: _append_async(broadcasts, result))
 
-    asyncio.run(op._async_execute({
-        "mask": np.array([[255, 255, 0, 0], [255, 255, 0, 0]], np.uint8),
-    }))
+    sky.image.flags.writeable = ground.image.flags.writeable = False
+    copy_to = Mock(wraps=bundle_ops.cv2.copyTo)
+    monkeypatch.setattr(bundle_ops.cv2, "copyTo", copy_to)
+    asyncio.run(op._async_execute({"mask": np.array([[128, 127]], np.uint8)}))
 
     result = broadcasts[0]["result"]
     assert result.center_index == 0
-    np.testing.assert_array_equal(
-        result.image,
-        np.array([[10, 10, 20, 20], [10, 10, 20, 20]], np.uint16))
+    assert result.exif == "sky"
+    expected = np.full(shape, 20, dtype)
+    expected[:, :2] = 10
+    np.testing.assert_array_equal(result.image, expected, strict=True)
+    assert not np.shares_memory(result.image, sky.image)
+    assert not np.shares_memory(result.image, ground.image)
+    if len(shape) == 3:
+        copy_to.assert_called_once()
+        assert np.shares_memory(result.image, copy_to.call_args.args[2])
+    else:
+        copy_to.assert_not_called()
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_window_blend_preserves_rgb_samples_and_input_ownership(dtype):
+    rng = np.random.default_rng(52)
+    sky, ground = rng.integers(0, np.iinfo(dtype).max + 1, (2, 17, 31, 3), dtype=dtype)
+    sky[0] = 0
+    ground[0] = np.iinfo(dtype).max
+    sky.flags.writeable = ground.flags.writeable = False
+    for density in (0., .5, 1.):
+        mask = rng.random(sky.shape[:2]) < density
+        mask.flags.writeable = False
+        expected = np.where(mask[..., None], sky, ground)
+        actual = bundle_ops._blend_window_images(sky, ground, mask)
+        np.testing.assert_array_equal(actual, expected, strict=True)
+        assert not np.shares_memory(actual, sky) and not np.shares_memory(actual, ground)
+
+
+def test_window_blend_falls_back_for_mixed_depth_and_other_layouts(monkeypatch):
+    monkeypatch.setattr(bundle_ops.cv2, "copyTo", Mock(side_effect=AssertionError))
+    sky = np.arange(60, dtype=np.uint16).reshape(4, 5, 3)
+    ground = sky + 500
+    mask = sky[..., 0] % 2 == 0
+    unaligned = np.ndarray(sky.shape, sky.dtype, buffer=bytearray(sky.nbytes + 1), offset=1)
+    unaligned[:] = sky
+    for a, b in (
+        (sky.astype(np.uint8), ground), (sky.astype(np.float32), ground.astype(np.float32)),
+        (sky[:, ::-1], ground), (sky, ground[::-1]), (unaligned, ground), (sky, unaligned),
+        (sky[..., :1].copy(), ground[..., :1].copy()),
+    ):
+        actual = bundle_ops._blend_window_images(a, b, mask)
+        np.testing.assert_array_equal(actual, np.where(mask[..., None], a, b), strict=True)
 
 
 def test_bundle_window_mean_resource_estimate_scales_with_window_only():
