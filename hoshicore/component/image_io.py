@@ -5,8 +5,12 @@ image_io包含了与图像IO相关的函数和类。
 """
 from __future__ import annotations
 
+import contextlib
+import os
+import zlib
 from io import BytesIO
-from typing import Optional, Union
+from typing import BinaryIO, Iterator, Optional, Union
+from uuid import uuid4
 
 import astropy.io.fits as fits
 import cv2
@@ -178,6 +182,84 @@ def _encode_32bit_tiff(img: np.ndarray) -> bytes:
         return buffer.getvalue()
 
 
+_PNG_STRIP_BYTES = 1 << 20
+_PNG_FILTER_ONLY = [cv2.IMWRITE_PNG_COMPRESSION, 0,
+                    cv2.IMWRITE_PNG_FILTER, cv2.IMWRITE_PNG_ALL_FILTERS]
+
+
+def _png_chunks(data: bytes | np.ndarray) -> Iterator[tuple[bytes, memoryview]]:
+    """Read chunks from an in-memory PNG produced by OpenCV or pyexiv2."""
+    view = memoryview(data).cast("B")
+    pos = 8
+    while pos < len(view):
+        size = int.from_bytes(view[pos:pos + 4], "big")
+        yield bytes(view[pos + 4:pos + 8]), view[pos + 8:pos + 8 + size]
+        pos += size + 12
+
+
+def _write_png_chunk(f: BinaryIO, kind: bytes, body: bytes | memoryview) -> None:
+    crc = zlib.crc32(body, zlib.crc32(kind))
+    f.writelines((len(body).to_bytes(4, "big"), kind, body, crc.to_bytes(4, "big")))
+
+
+def _encode_png(img: np.ndarray, params: list[int]) -> np.ndarray:
+    ok, buf = cv2.imencode(".png", img, params)
+    if not ok:
+        raise RuntimeError("PNG encoding failed")
+    return buf
+
+
+def _filtered_png_strips(img: np.ndarray) -> Iterator[tuple[bytes, memoryview]]:
+    """Repeat the preceding row so vertical filters see the correct pixels at seams."""
+    row_bytes = img[0].nbytes + 1  # One filter byte precedes each scanline.
+    rows = max(1, _PNG_STRIP_BYTES // row_bytes)
+    for start in range(0, len(img), rows):
+        lead = min(start, 1)
+        strip = img[start - lead:start + rows]
+        chunks = _png_chunks(_encode_png(strip, _PNG_FILTER_ONLY))
+        header = bytes(next(chunks)[1])
+        scan = zlib.decompress(b"".join(body for kind, body in chunks if kind == b"IDAT"))
+        yield header, memoryview(scan)[lead * row_bytes:]
+
+
+def _save_png(filename: str, img: np.ndarray, level: int, exif: Optional[ExifData]) -> None:
+    """Stream filtered strips through one zlib stream, then publish the completed PNG."""
+    metadata = []
+    if exif is not None:
+        # Only pass a one-pixel image through pyexiv2 to avoid copying the full PNG.
+        carrier = _encode_png(np.zeros((1, 1) + img.shape[2:], img.dtype), [])
+        metadata = [(k, b) for k, b in _png_chunks(encode_exif_data(carrier, exif))
+                    if k not in (b"IHDR", b"PLTE", b"IDAT", b"IEND")]
+
+    # Match libpng's smaller deflate window and single IDAT for small images.
+    wbits = min(15, max(9, (img.nbytes + len(img) - 1).bit_length()))
+    compressor = zlib.compressobj(level, wbits=wbits)
+    # Exclusive creation keeps concurrent writers separate and respects the usual umask.
+    partial = os.path.join(os.path.dirname(filename), f".{uuid4().hex}.part")
+    stream = open(partial, "xb")
+    try:
+        with stream as f:
+            pending = b""
+            for i, (header, scan) in enumerate(_filtered_png_strips(img)):
+                if i == 0:
+                    f.write(b"\x89PNG\r\n\x1a\n")
+                    height = len(img).to_bytes(4, "big")
+                    _write_png_chunk(f, b"IHDR", header[:4] + height + header[8:])
+                    for kind, body in metadata:
+                        _write_png_chunk(f, kind, body)
+                pending += compressor.compress(scan)
+                if len(pending) >= 8192:
+                    _write_png_chunk(f, b"IDAT", pending)
+                    pending = b""
+            _write_png_chunk(f, b"IDAT", pending + compressor.flush())
+            _write_png_chunk(f, b"IEND", b"")
+        os.replace(partial, filename)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(partial)
+        raise
+
+
 def save_img(filename: str,
              img: np.ndarray,
              png_compressing: int = 0,
@@ -185,8 +267,8 @@ def save_img(filename: str,
              exif: Optional[ExifData] = None):
     """保存单个图像到指定路径下，并添加exif信息和色彩配置文件。
     
-    该函数会将图像转换为字节流，随后使用pyexiv2将exif和icc_profile信息写入文件。
-    如果pyexiv2不可用，则直接将图像写入文件。
+    压缩级别 1–9 的 8/16 位 PNG 分条编码，完成后原子替换目标文件。
+    元数据通过 pyexiv2 写入。
 
     Args:
         filename (str): The tgt filename.
@@ -202,7 +284,12 @@ def save_img(filename: str,
     logger.info(f"Saving image to {filename} ...")
     suffix = filename.upper().split(".")[-1]
 
-    
+    if (suffix == "PNG" and isinstance(png_compressing, (int, np.integer))
+            and 1 <= png_compressing <= 9 and img.dtype in (np.uint8, np.uint16)
+            and img.size and (img.ndim == 2 or (img.ndim == 3 and img.shape[2] in (1, 3, 4)))):
+        _save_png(filename, img, int(png_compressing), exif)
+        return
+
     is_32bit_tiff = suffix in ["TIF", "TIFF"] and (
         (img.dtype.kind == "u" and img.dtype.itemsize == 4)
         or (img.dtype.kind == "f" and img.dtype.itemsize == 4)
@@ -254,7 +341,6 @@ def peek_shape(file_path: str) -> tuple[tuple[int, ...], int]:
         (shape, dtype_bytes): shape 为 (H, W) 或 (H, W, C)，
         dtype_bytes 为每像素每通道字节数。
     """
-    import os
     if not os.path.isfile(file_path):
         raise FileNotFoundError(f"peek_shape: file not found: {file_path}")
 
